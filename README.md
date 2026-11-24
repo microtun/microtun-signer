@@ -2,6 +2,10 @@
 
 A small Rust service that signs firmware digests.
 
+<p align="center">
+  <img src="assets/microtun-signer-mascot.png" alt="microtun-signer mascot: a superhero microchip signing firmware" width="420">
+</p>
+
 It supports:
 
 - GitHub users via the OAuth authorization code flow (browser sign-in, PKCE, refresh tokens)
