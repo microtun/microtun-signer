@@ -379,16 +379,23 @@ cargo test --all-targets --locked
 - GitHub Actions signing policies are configured in `config.toml`; start from `config.example.toml`.
 - Release tags must be `vX.Y.Z` and match both `Cargo.toml` and `debian/changelog`.
 
+## Contributing
+
+Contributions are welcome. Before a contribution can be merged, the contributor
+must complete the applicable Contributor License Agreement (CLA). Contributions
+made on behalf of an employer or other organization may also require an entity
+CLA or equivalent authorization. See [`CONTRIBUTING.md`](CONTRIBUTING.md), the
+[`Individual CLA`](https://github.com/microtun/legal/blob/main/CLA-INDIVIDUAL.md), and the [`Entity CLA`](https://github.com/microtun/legal/blob/main/CLA-ENTITY.md)
+for details.
+
 ## License
 
-Microtun is **dual-licensed**:
+microtun is **dual-licensed**:
 
-- **Noncommercial license:** [PolyForm Noncommercial License 1.0.0](LICENSE). 
-  You may use, modify, and distribute
-  Microtun for purposes permitted by that license, including its provisions
-  for qualifying noncommercial organizations. This is a source-available
-  license, **not an open-source license**.
-- **Commercial license:** A separate written commercial license is
-  **available upon request**. Commercial rights are granted only under a 
-  separately agreed commercial license, not by the 
-  PolyForm Noncommercial License or merely by making a request.
+- **Noncommercial license:** the [PolyForm Noncommercial License
+  1.0.0](LICENSE), including its provisions for qualifying noncommercial
+  organizations. This is a source-available license, **not an open-source
+  license**.
+- **Commercial license:** a separate written agreement, available on request.
+  Commercial rights come only from that agreement, not from the PolyForm
+  Noncommercial License and not merely from making a request.
