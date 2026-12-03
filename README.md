@@ -1,23 +1,36 @@
 # microtun-signer
 
-A small Rust service that signs firmware digests.
+A small Rust service and CLI for signing firmware digests with ECDSA, RSA-PSS,
+and stateful post-quantum LMS.
 
 <p align="center">
   <img src="assets/microtun-signer-mascot.png" alt="microtun-signer mascot: a superhero microchip signing firmware" width="420">
 </p>
 
-It supports:
-
-- GitHub users via the OAuth authorization code flow (browser sign-in, PKCE, refresh tokens)
-- GitHub Actions via OIDC
-- Signing keys are encrypted at rest and must be unlocked after every restart
-- Local development keys for offline builds and tests (`--url local:`), without a service
+- GitHub user authentication via OAuth (browser sign-in, PKCE, refresh tokens)
+  and GitHub Actions authentication via OIDC
+- Identity-based access policies for individual signing keys
+- Encrypted service keys, manually unlocked after every restart
+- Offline development signing with local keys (`--url local:`), without a service
 
 ## Supported algorithms
 
-- P-256 (secp256r1 / prime256v1)
-- secp256k1 (RPI Pico 2)
-- RSA-PSS (Espressif ESP32 SBV2)
+Use the algorithm identifier for the `Algorithm` field in `[[Key]]` and
+the `--algorithm` CLI option.
+
+| Algorithm | Scheme | Signature size | Signing capacity |
+| --- | --- | ---: | ---: |
+| `p256` (alias `secp256r1`) | ECDSA P-256 (prime256v1) | 64 bytes | — |
+| `secp256k1` | ECDSA (RPi Pico 2) | 64 bytes | — |
+| `rsa-pss-2048` | RSA-PSS-2048 | 256 bytes | — |
+| `rsa-pss-3072` | RSA-PSS-3072 (Espressif ESP32 SBV2) | 384 bytes | — |
+| `rsa-pss-4096` | RSA-PSS-4096 | 512 bytes | — |
+| `lms-sha256-m32-h5-w4` | LMS | 2352 bytes | 32 |
+| `lms-sha256-m32-h10-w4` (alias `lms`) | LMS | 2512 bytes | 1024 |
+
+All algorithms use the same service API and CLI. ECDSA and RSA-PSS are
+stateless and also available for local development. LMS requires persistent signing state; see
+[LMS keys](#lms-keys) before using it.
 
 ## Build
 
@@ -30,46 +43,87 @@ cp config.example.toml config.toml
 
 Edit `config.toml` with your server, GitHub, access-policy, and signing-key settings.
 
-## Signing key
+## Provision signing keys
 
-The private key must be encrypted PKCS#8. Every `[[Key]]` must explicitly set
-`Algorithm = "p256"` (also accepts `"secp256r1"`),
-`Algorithm = "secp256k1"`, or `Algorithm = "rsa-pss"`.
+Each service key requires an encrypted PKCS#8 private key and a `[[Key]]`
+entry with an explicit `Algorithm` matching the key. RSA-PSS identifiers
+include the exact RSA modulus size; other sizes are not supported.
 
-P-256 / secp256r1 example:
+### Generate an encrypted key
 
-```bash
-openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 | \
-  openssl pkcs8 -topk8 \
-  -v2 aes-256-cbc \
-  -scrypt -scrypt_N 16384 -scrypt_r 8 -scrypt_p 8 \
-  -out firmware-signing-key.encrypted.pem
-```
-
-secp256k1 example:
+The offline `generate` subcommand requires no configuration, signer URL,
+or running service. Choose an algorithm from the table above:
 
 ```bash
-openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp256k1 | \
-  openssl pkcs8 -topk8 \
-    -v2 aes-256-cbc \
-    -scrypt -scrypt_N 16384 -scrypt_r 8 -scrypt_p 8 \
-    -out firmware-signing-key.encrypted.pem
+microtun-signer generate -a p256 -o firmware-signing-key.encrypted.pem
+microtun-signer generate -a rsa-pss-3072 -o esp32.encrypted.pem
+microtun-signer generate -a lms -o firmware-lms.pem
 ```
 
-RSA-PSS example:
+The command prompts twice for a nonempty passphrase with hidden terminal
+input. Passphrases are not accepted as command-line arguments or environment
+variables. Use a strong passphrase.
 
-```bash
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 | \
-  openssl pkcs8 -topk8 \
-    -v2 aes-256-cbc \
-    -scrypt -scrypt_N 16384 -scrypt_r 8 -scrypt_p 8 \
-    -out firmware-signing-key.encrypted.pem
+The output is an `ENCRYPTED PRIVATE KEY` PKCS#8 PEM using PBES2/AES-256-CBC
+and scrypt (`N=16384`, `r=8`, `p=8`), with a fresh random salt and IV. No
+unencrypted private key is written to disk. The destination must not exist
+(including symlinks); its parent directory must exist and support hard links.
+Files are created with mode `0600`. LMS also creates a `.state` journal.
+
+The long options are `--algorithm` and `--output` (`--out` is also accepted).
+For unencrypted development keys, use [`local init`](#local-development-keys)
+instead.
+
+### Configure a key
+
+Install the encrypted PEM so the service user can read it (for example
+`root:microtun-signer`, mode `0640` on Debian), and configure its ID, algorithm,
+and path:
+
+```toml
+[[Key]]
+ID = "microtun-firmware-prod"
+Algorithm = "p256"
+PEMPath = "/etc/microtun-signer/firmware-signing-key.encrypted.pem"
+State = "active"
 ```
+
+Configure the identities and policies allowed to sign with the key in
+`config.toml`, using [`config.example.toml`](config.example.toml) as a
+starting point. The key starts locked and must be unlocked by an operator
+after each service restart.
+
+### LMS keys
+
+LMS ([RFC 8554](https://www.rfc-editor.org/rfc/rfc8554)) is stateful and has a
+finite signing capacity. In addition to the encrypted PEM, `generate` creates
+a `<output>.state` journal. Move (do not copy) it to a persistent local
+filesystem accessible exclusively to the service user, owned by that user
+with mode `0600`. Configure its distinct absolute path in the `[[Key]]` block:
+
+```toml
+LMSStatePath = "/var/lib/microtun-signer/firmware-lms.pem.state"
+```
+
+**Never clone, reset, truncate, replace, or restore LMS state**, including
+through VM/disk snapshots. Use one authoritative journal per key in a single
+deployment. State is committed durably before a signature is returned, but
+rollback across restarts cannot always be detected. Failed operations may consume leaves.
+If state is lost, uncertain, or exhausted, retire the key and replace the
+verifier trust anchor.
+
+The software LMS implementation has not been independently audited and does
+not meet NIST SP 800-208's non-exporting hardware-module requirements.
+Production trust roots warrant independent review and, where SP 800-208
+compliance is required, a suitable hardware-backed implementation.
+
+See [LMS signing](docs/lms.md) for a complete configuration example,
+state-management requirements, implementation, and verification details.
 
 ## Run the service
 
 ```bash
-./target/release/microtun-signer serve
+./target/release/microtun-signer --config config.toml serve
 ```
 
 The GitHub OAuth client secret is read from a systemd credential via
@@ -111,7 +165,7 @@ PEMPath = "/etc/microtun-signer/p256-prod.encrypted.pem"
 
 [[Key]]
 ID = "microtun-esp32-prod"
-Algorithm = "rsa-pss"
+Algorithm = "rsa-pss-3072"
 PEMPath = "/etc/microtun-signer/esp32-prod.encrypted.pem"
 ```
 
@@ -242,12 +296,20 @@ MICROTUN_SIGNER_TOKEN="$TOKEN" \
   --digest "$DIGEST_BASE64"
 ```
 
-On success, the command writes only the base64 signature to stdout. P-256
-(secp256r1) and secp256k1 signatures are ECDSA over the supplied 32-byte SHA-256
-digest (treated as a prehash, **not hashed again**) and use the fixed-width
-64-byte `r || s` encoding (32-byte big-endian `r`, then 32-byte big-endian `s`;
-**not** ASN.1 DER). RSA-PSS signatures are 256 bytes for RSA-2048 and 384
-bytes for RSA-3072.
+## Signature formats
+
+`sign` accepts a base64-encoded 32-byte SHA-256 firmware digest and writes
+only the base64 signature to stdout on success, regardless of authentication
+method.
+
+- **ECDSA:** signs the supplied digest as a prehash (not hashed again).
+  Signatures use fixed-width `r || s` (two 32-byte big-endian integers),
+  not ASN.1 DER.
+- **RSA-PSS:** signs the supplied SHA-256 prehash using MGF1-SHA-256 and a
+  32-byte salt. The signature size matches the RSA modulus size.
+- **LMS:** signs the supplied 32 digest bytes as its message, including LMS's
+  own internal hashing. Signatures use single-level HSS framing, not raw LMS.
+  See [LMS verification and wire format](docs/lms.md#verification-and-wire-format).
 
 ## Get a public key
 
@@ -280,13 +342,16 @@ only has to change the URL.
   --url local: --key-id my-project-p256 --digest "$DIGEST_BASE64"
 ```
 
-`local init` accepts the same algorithms as `[[Key]]` (`p256`/`secp256r1`,
-`secp256k1`, `rsa-pss`; RSA keys are 3072 bits unless `--rsa-bits 2048` or
-`4096` is given). It does nothing if the key already exists, and fails if the
-existing key has a different algorithm or RSA size, so it is safe to run from
-setup scripts and CI.
+`local init` supports all ECDSA and RSA-PSS algorithms in the table above,
+but not LMS. It does nothing if the key already exists with the requested
+algorithm, and fails if the algorithm (including RSA size) differs, so it is
+safe to run from setup scripts and CI.
 
-Do not ship anything signed with a local key, and remember that a device
+```bash
+microtun-signer local init --key-id my-project-rsa --algorithm rsa-pss-3072
+```
+
+Do not ship anything signed with a local development key, and remember that a device
 provisioned to trust one (for example through eFuses or OTP) depends on that
 key file from then on: back it up like any other key you cannot regenerate.
 
@@ -324,9 +389,10 @@ microtun-signer local import \
   --key-id my-project-k1 --algorithm secp256k1 --pem old-dev-key.pem
 ```
 
-The file must be an unencrypted PEM private key: PKCS#8, or OpenSSL's
-traditional `EC PRIVATE KEY` / `RSA PRIVATE KEY`. It is copied into the store
-as PKCS#8 and the original is left in place. Importing the same key again is a
+The file must be an unencrypted ECDSA or RSA private key in PEM format:
+PKCS#8, or OpenSSL's traditional `EC PRIVATE KEY` / `RSA PRIVATE KEY`. It is copied into the store
+as PKCS#8 and the original is left in place. RSA imports must match the exact
+modulus size specified by `--algorithm`. Importing the same key again is a
 no-op; importing a different key under an existing ID is refused.
 
 ## API
@@ -347,7 +413,7 @@ The version endpoint returns the running package version:
 
 ```json
 {
-  "version": "0.8.0"
+  "version": "0.14.0"
 }
 ```
 
@@ -382,6 +448,14 @@ cargo test --all-targets --locked
 - Restarting the service locks all keys again and invalidates all human sessions, including their refresh tokens.
 - GitHub Actions signing policies are configured in `config.toml`; start from `config.example.toml`.
 - Release tags must be `vX.Y.Z` and match both `Cargo.toml` and `debian/changelog`.
+
+### Upgrading older configurations
+
+Replace the former `rsa-pss` algorithm identifier with the size-specific
+identifier matching the existing key. Supported RSA keys do not need to be
+regenerated or re-encrypted. Existing local RSA keys are recognized
+under their size-specific algorithm automatically; the former `--rsa-bits`
+flag is no longer used.
 
 ## Contributing
 

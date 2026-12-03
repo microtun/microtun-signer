@@ -3,10 +3,12 @@ mod auth;
 mod authorization;
 mod client;
 mod config;
+mod generate;
 mod key;
 mod local;
 mod oauth;
 mod session_cache;
+mod state;
 #[cfg(test)]
 mod test_github;
 
@@ -70,6 +72,9 @@ struct Cli {
 enum Commands {
     /// Run the signer service.
     Serve,
+
+    /// Generate a passphrase-encrypted PKCS#8 private key PEM.
+    Generate(generate::GenerateArgs),
 
     /// Interactively unlock an active signing key, or every key in a keyring.
     Unlock(UnlockArgs),
@@ -136,6 +141,7 @@ async fn main() -> Result<()> {
         Commands::Serve => {
             run_server(config.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH))).await
         }
+        Commands::Generate(args) => generate::run(args),
         Commands::Unlock(args) => unlock(args, config.as_deref()).await,
         Commands::Sign(args) => {
             let url = url.context("--url is required unless MICROTUN_SIGNER_URL is set")?;

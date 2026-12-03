@@ -1336,7 +1336,20 @@ pub async fn create_signature(
         .get(&key_id)
         .expect("validated key must remain present in immutable keyring");
     let firmware_digest = hex::encode(digest);
-    let signature = match key.sign_digest(&digest) {
+    // LMS commits its next leaf with a synchronous durable filesystem write.
+    // Do not block the async runtime on storage or a contended journal lock.
+    let signing_result = if key.algorithm().is_lms() {
+        let keys = Arc::clone(&state.keys);
+        let id = key_id.clone();
+        tokio::task::spawn_blocking(move || {
+            keys.get(&id).ok_or(SignError::Failed)?.sign_digest(&digest)
+        })
+        .await
+        .unwrap_or(Err(SignError::Failed))
+    } else {
+        key.sign_digest(&digest)
+    };
+    let signature = match signing_result {
         Ok(signature) => signature,
         Err(SignError::Locked) => {
             return Err(ApiError::new(

@@ -52,12 +52,22 @@ Keys = ["microtun-firmware-prod"]
 # referenced by the signing URL and authorization policies below.
 [[Key]]
 ID = "microtun-firmware-prod"
-# Required. Supported values: "p256" (alias "secp256r1"), "secp256k1", and "rsa-pss".
+# Required. Supported values: "p256" (alias "secp256r1"), "secp256k1",
+# "rsa-pss-2048", "rsa-pss-3072", and "rsa-pss-4096".
+# LMS: "lms-sha256-m32-h5-w4" (32 signatures), "lms-sha256-m32-h10-w4" 
+# (1024 signatures, alias "lms"). LMS requires a distinct absolute 
+# LMSStatePath pointing to its generated encrypted checkpoint journal, 
+# owned by the service user, mode 0600. NEVER reset or restore it.
+# Example: LMSStatePath = "/var/lib/microtun-signer/firmware-lms.pem.state"
+# RSA algorithms must match the exact modulus size of the private key.
 Algorithm = "p256"
 PEMPath = "/etc/microtun-signer/firmware-signing-key.encrypted.pem"
 State = "active"
 # The key must be encrypted with PBES2/AES-256 and either scrypt (r >= 8,
-# N*p >= 2^17) or PBKDF2-HMAC-SHA-256/512 with >= 600000 iterations, e.g.:
+# N*p >= 2^17) or PBKDF2-HMAC-SHA-256/512 with >= 600000 iterations.
+# Generate a compatible key using the built-in offline command:
+#   microtun-signer generate -a p256 -o firmware-signing-key.encrypted.pem
+# Alternatively, encrypt an existing private key with OpenSSL:
 #   openssl pkcs8 -topk8 -v2 aes-256-cbc -scrypt \
 #     -scrypt_N 16384 -scrypt_r 8 -scrypt_p 8 -in plain.pem -out encrypted.pem
 # No passphrase credential is configured here. Active keys always start locked;

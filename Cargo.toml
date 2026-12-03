@@ -16,31 +16,34 @@ anyhow = "1.0"
 atomic-write-file = "0.3.1"
 axum = "0.8"
 base64 = "0.22"
-clap = { version = "4.5", features = ["derive", "env"] }
+clap = { version = "4.6", features = ["derive", "env"] }
 dirs = "7.0"
-getrandom = "0.3"
+getrandom = { version = "0.4", features = ["sys_rng"] }
 hex = "0.4"
+hybrid-array = "0.4"
 jsonwebtoken = "9.3.1"
 k256 = { version = "0.13.4", default-features = false, features = ["ecdsa", "pem", "std"] }
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "pem", "std"] }
 libc = "0.2"
+lms-signature = { git = "https://github.com/microtun/lms-signature.git", branch = "main" }
 oauth2 = { version = "5.0.0", default-features = false, features = ["reqwest"] }
 rand = "0.8.8"
 rsa = { version = "0.9.10", features = ["pkcs5", "sha2"] }
 pkcs8 = { version = "0.10.2", features = ["encryption", "pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rpassword = "7.5.4"
+rpassword = "7.5.5"
+ring = "0.17.14"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
-tokio = { version = "1.40", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 toml = "0.8"
 tower-http = { version = "0.6", features = ["catch-panic", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-ulid = "1.1"
-zeroize = "1.8"
+ulid = "1.2"
+zeroize = "1.9"
 keyring = "4.2"
 tower_governor = { version = "0.8", default-features = false, features = ["axum"] }
 webbrowser = "1.2"

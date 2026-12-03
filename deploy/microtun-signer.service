@@ -10,6 +10,8 @@ Group=microtun-signer
 # Needed to hand the admin socket to the operators group (AdminSocketGroup).
 SupplementaryGroups=microtun-signer-operators
 LoadCredentialEncrypted=github-oauth-client-secret:/etc/credstore.encrypted/microtun-github-oauth-client-secret
+StateDirectory=microtun-signer
+StateDirectoryMode=0700
 RuntimeDirectory=microtun-signer
 # Operators are not in the service group, so they need search (x) permission
 # to reach the socket. The socket itself is 0660 service-user:operators.

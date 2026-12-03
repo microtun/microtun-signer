@@ -26,16 +26,11 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{Args, Subcommand};
 use k256::ecdsa::SigningKey as Secp256k1SigningKey;
 use p256::ecdsa::SigningKey as P256SigningKey;
 use pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
-use rand::rngs::OsRng;
-use rsa::{
-    RsaPrivateKey, pkcs1::DecodeRsaPrivateKey, pss::SigningKey as RsaPssSigningKey,
-    traits::PublicKeyParts,
-};
-use sha2::Sha256;
+use rsa::{RsaPrivateKey, pkcs1::DecodeRsaPrivateKey};
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
@@ -50,8 +45,6 @@ use crate::{
 const URL_SCHEME: &str = "local:";
 /// Overrides the default store directory for a bare `local:` URL.
 const DIR_ENV: &str = "MICROTUN_SIGNER_LOCAL_DIR";
-const DEFAULT_RSA_BITS: usize = 3072;
-const SUPPORTED_RSA_BITS: [usize; 3] = [2048, 3072, 4096];
 
 const PRIVATE_SUFFIX: &str = ".pem";
 const PUBLIC_SUFFIX: &str = ".pub.pem";
@@ -90,11 +83,7 @@ struct InitArgs {
     key_id: String,
 
     #[arg(short = 'a', long, value_enum)]
-    algorithm: AlgorithmArg,
-
-    /// RSA modulus size for rsa-pss keys: 2048, 3072 or 4096 [default: 3072].
-    #[arg(long)]
-    rsa_bits: Option<usize>,
+    algorithm: KeyAlgorithm,
 }
 
 #[derive(Debug, Args)]
@@ -104,7 +93,7 @@ struct ImportArgs {
     key_id: String,
 
     #[arg(short = 'a', long, value_enum)]
-    algorithm: AlgorithmArg,
+    algorithm: KeyAlgorithm,
 
     /// Unencrypted PEM private key: PKCS#8, or the traditional OpenSSL
     /// `EC PRIVATE KEY`/`RSA PRIVATE KEY` formats. The file is left in place.
@@ -116,25 +105,6 @@ struct ImportArgs {
 struct PathArgs {
     #[arg(short = 'k', long = "key-id", env = "MICROTUN_SIGNER_KEY_ID")]
     key_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum AlgorithmArg {
-    #[value(alias = "secp256r1")]
-    P256,
-    Secp256k1,
-    #[value(name = "rsa-pss")]
-    RsaPss,
-}
-
-impl From<AlgorithmArg> for KeyAlgorithm {
-    fn from(value: AlgorithmArg) -> Self {
-        match value {
-            AlgorithmArg::P256 => Self::P256,
-            AlgorithmArg::Secp256k1 => Self::Secp256k1,
-            AlgorithmArg::RsaPss => Self::RsaPss,
-        }
-    }
 }
 
 /// Whether `--url` selects local signing rather than a signer service.
@@ -196,15 +166,12 @@ pub fn run(args: LocalArgs, url: Option<&str>) -> Result<()> {
     let store = LocalStore::resolve(args.dir.as_deref(), url)?;
     match args.command {
         LocalCommand::Init(init) => {
-            let algorithm = KeyAlgorithm::from(init.algorithm);
-            if init.rsa_bits.is_some() && algorithm != KeyAlgorithm::RsaPss {
-                bail!("--rsa-bits only applies to --algorithm rsa-pss");
-            }
-            let outcome = store.init(&init.key_id, algorithm, init.rsa_bits)?;
+            let algorithm = init.algorithm;
+            let outcome = store.init(&init.key_id, algorithm)?;
             report(&store, &init.key_id, algorithm, outcome);
         }
         LocalCommand::Import(import) => {
-            let algorithm = KeyAlgorithm::from(import.algorithm);
+            let algorithm = import.algorithm;
             let pem = Zeroizing::new(
                 fs::read_to_string(&import.pem)
                     .with_context(|| format!("failed to read {}", import.pem.display()))?,
@@ -295,7 +262,7 @@ impl LocalStore {
         validate_local_key_id(key_id)?;
         self.load_existing(key_id)?.ok_or_else(|| {
             anyhow!(
-                "unknown local signing key {key_id} in {}; create it with `microtun-signer local init --key-id {key_id} --algorithm <p256|secp256k1|rsa-pss>`",
+                "unknown local signing key {key_id} in {}; create it with `microtun-signer local init --key-id {key_id} --algorithm <p256|secp256k1|rsa-pss-2048|rsa-pss-3072|rsa-pss-4096>`",
                 self.dir.display()
             )
         })
@@ -318,21 +285,14 @@ impl LocalStore {
             .map(Some)
     }
 
-    fn init(
-        &self,
-        key_id: &str,
-        algorithm: KeyAlgorithm,
-        rsa_bits: Option<usize>,
-    ) -> Result<Outcome> {
+    fn init(&self, key_id: &str, algorithm: KeyAlgorithm) -> Result<Outcome> {
         validate_local_key_id(key_id)?;
-        if let Some(bits) = rsa_bits
-            && !SUPPORTED_RSA_BITS.contains(&bits)
-        {
-            bail!("--rsa-bits must be 2048, 3072 or 4096");
+        if algorithm.is_lms() {
+            bail!("LMS is stateful; use generate and the signer service, not local init");
         }
         self.prepare_dir()?;
         if self.load_existing(key_id)?.is_none() {
-            let key = generate(algorithm, rsa_bits.unwrap_or(DEFAULT_RSA_BITS))?;
+            let key = UnlockedKeyMaterial::generate(algorithm)?;
             if self.publish_private(key_id, &key)? {
                 self.write_public(key_id, &key)?;
                 return Ok(Outcome::Created);
@@ -346,11 +306,6 @@ impl LocalStore {
                 existing.algorithm().as_str(),
                 algorithm.as_str()
             );
-        }
-        if let (Some(wanted), Some(actual)) = (rsa_bits, rsa_bits_of(&existing))
-            && wanted != actual
-        {
-            bail!("local key {key_id} already exists as RSA-{actual}, not RSA-{wanted}");
         }
         self.write_public(key_id, &existing)?;
         Ok(Outcome::AlreadyPresent)
@@ -507,44 +462,18 @@ fn validate_local_key_id(key_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn generate(algorithm: KeyAlgorithm, rsa_bits: usize) -> Result<UnlockedKeyMaterial> {
-    Ok(match algorithm {
-        KeyAlgorithm::P256 => UnlockedKeyMaterial::P256(P256SigningKey::random(&mut OsRng)),
-        KeyAlgorithm::Secp256k1 => {
-            UnlockedKeyMaterial::Secp256k1(Secp256k1SigningKey::random(&mut OsRng))
-        }
-        KeyAlgorithm::RsaPss => {
-            let key = RsaPrivateKey::new(&mut OsRng, rsa_bits)
-                .context("failed to generate an RSA key")?;
-            UnlockedKeyMaterial::RsaPss(RsaPssSigningKey::<Sha256>::new(key))
-        }
-    })
-}
-
 /// Parse a key file written by this store. The file says what it is.
 fn parse_stored(pem: &str) -> Result<UnlockedKeyMaterial> {
-    [
-        KeyAlgorithm::P256,
-        KeyAlgorithm::Secp256k1,
-        KeyAlgorithm::RsaPss,
-    ]
-    .into_iter()
-    .find_map(|algorithm| parse_pkcs8(algorithm, pem))
-    .ok_or_else(|| anyhow!("expected an unencrypted PKCS#8 P-256, secp256k1 or RSA private key"))
-}
-
-fn parse_pkcs8(algorithm: KeyAlgorithm, pem: &str) -> Option<UnlockedKeyMaterial> {
-    match algorithm {
-        KeyAlgorithm::P256 => P256SigningKey::from_pkcs8_pem(pem)
-            .ok()
-            .map(UnlockedKeyMaterial::P256),
-        KeyAlgorithm::Secp256k1 => Secp256k1SigningKey::from_pkcs8_pem(pem)
-            .ok()
-            .map(UnlockedKeyMaterial::Secp256k1),
-        KeyAlgorithm::RsaPss => RsaPrivateKey::from_pkcs8_pem(pem)
-            .ok()
-            .map(|key| UnlockedKeyMaterial::RsaPss(RsaPssSigningKey::<Sha256>::new(key))),
+    if let Ok(key) = P256SigningKey::from_pkcs8_pem(pem) {
+        return Ok(UnlockedKeyMaterial::P256(key));
     }
+    if let Ok(key) = Secp256k1SigningKey::from_pkcs8_pem(pem) {
+        return Ok(UnlockedKeyMaterial::Secp256k1(key));
+    }
+    let key = RsaPrivateKey::from_pkcs8_pem(pem).map_err(|_| {
+        anyhow!("expected an unencrypted PKCS#8 P-256, secp256k1 or RSA private key")
+    })?;
+    UnlockedKeyMaterial::from_rsa_private_key(key)
 }
 
 /// Parse a key handed to `local import`: PKCS#8, or the traditional SEC1/
@@ -555,48 +484,60 @@ fn parse_import(algorithm: KeyAlgorithm, pem: &str) -> Result<UnlockedKeyMateria
             "the key is passphrase-protected; local keys are stored unencrypted, so decrypt it first (openssl pkey -in encrypted.pem -out plain.pem)"
         );
     }
-    let traditional = || match algorithm {
-        KeyAlgorithm::P256 => p256::SecretKey::from_sec1_pem(pem)
-            .ok()
-            .map(|key| UnlockedKeyMaterial::P256(P256SigningKey::from(key))),
-        KeyAlgorithm::Secp256k1 => k256::SecretKey::from_sec1_pem(pem)
-            .ok()
-            .map(|key| UnlockedKeyMaterial::Secp256k1(Secp256k1SigningKey::from(key))),
-        KeyAlgorithm::RsaPss => RsaPrivateKey::from_pkcs1_pem(pem)
-            .ok()
-            .map(|key| UnlockedKeyMaterial::RsaPss(RsaPssSigningKey::<Sha256>::new(key))),
+    let invalid_pem = || {
+        anyhow!(
+            "the file is not an unencrypted PEM private key for --algorithm {}",
+            algorithm.as_str()
+        )
     };
-    let key = parse_pkcs8(algorithm, pem)
-        .or_else(traditional)
-        .ok_or_else(|| {
-            anyhow!(
-                "the file is not an unencrypted PEM private key for --algorithm {}",
-                algorithm.as_str()
-            )
-        })?;
-    if let Some(bits) = rsa_bits_of(&key)
-        && bits < 2048
-    {
-        bail!("RSA-{bits} keys are too small; use at least 2048 bits");
+    let key = match algorithm {
+        KeyAlgorithm::LmsSha256M32H5W4 | KeyAlgorithm::LmsSha256M32H10W4 => {
+            bail!("LMS private keys cannot be imported into the local store")
+        }
+        KeyAlgorithm::P256 => P256SigningKey::from_pkcs8_pem(pem)
+            .ok()
+            .or_else(|| {
+                p256::SecretKey::from_sec1_pem(pem)
+                    .ok()
+                    .map(P256SigningKey::from)
+            })
+            .map(UnlockedKeyMaterial::P256)
+            .ok_or_else(invalid_pem)?,
+        KeyAlgorithm::Secp256k1 => Secp256k1SigningKey::from_pkcs8_pem(pem)
+            .ok()
+            .or_else(|| {
+                k256::SecretKey::from_sec1_pem(pem)
+                    .ok()
+                    .map(Secp256k1SigningKey::from)
+            })
+            .map(UnlockedKeyMaterial::Secp256k1)
+            .ok_or_else(invalid_pem)?,
+        KeyAlgorithm::RsaPss2048 | KeyAlgorithm::RsaPss3072 | KeyAlgorithm::RsaPss4096 => {
+            let key = RsaPrivateKey::from_pkcs8_pem(pem)
+                .ok()
+                .or_else(|| RsaPrivateKey::from_pkcs1_pem(pem).ok())
+                .ok_or_else(invalid_pem)?;
+            UnlockedKeyMaterial::from_rsa_private_key(key)?
+        }
+    };
+    if key.algorithm() != algorithm {
+        bail!(
+            "private key has algorithm {}, not {}",
+            key.algorithm().as_str(),
+            algorithm.as_str()
+        );
     }
     Ok(key)
 }
 
-fn rsa_bits_of(key: &UnlockedKeyMaterial) -> Option<usize> {
-    match key {
-        UnlockedKeyMaterial::RsaPss(signing_key) => {
-            let private: &RsaPrivateKey = signing_key.as_ref();
-            Some(private.n().bits())
-        }
-        _ => None,
-    }
-}
-
 fn private_pem(key: &UnlockedKeyMaterial) -> Result<Zeroizing<String>> {
     match key {
+        UnlockedKeyMaterial::Lms(_) => bail!("LMS private keys cannot be stored locally"),
         UnlockedKeyMaterial::P256(signing_key) => signing_key.to_pkcs8_pem(LineEnding::LF),
         UnlockedKeyMaterial::Secp256k1(signing_key) => signing_key.to_pkcs8_pem(LineEnding::LF),
-        UnlockedKeyMaterial::RsaPss(signing_key) => {
+        UnlockedKeyMaterial::RsaPss2048(signing_key)
+        | UnlockedKeyMaterial::RsaPss3072(signing_key)
+        | UnlockedKeyMaterial::RsaPss4096(signing_key) => {
             let private: &RsaPrivateKey = signing_key.as_ref();
             private.to_pkcs8_pem(LineEnding::LF)
         }
@@ -617,10 +558,14 @@ mod tests {
         signature::hazmat::PrehashVerifier,
     };
     use pkcs8::DecodePublicKey;
+    use rand::rngs::OsRng;
     use rsa::{
         RsaPublicKey,
+        pkcs1::EncodeRsaPrivateKey,
         pss::{Signature as RsaPssSignature, VerifyingKey as RsaPssVerifyingKey},
+        traits::PublicKeyParts,
     };
+    use sha2::Sha256;
 
     use super::*;
 
@@ -724,7 +669,7 @@ mod tests {
         let store = TempStore::new("p256");
         let id = "test-local-p256";
         assert_eq!(
-            store.init(id, KeyAlgorithm::P256, None).unwrap(),
+            store.init(id, KeyAlgorithm::P256).unwrap(),
             Outcome::Created
         );
         assert_eq!(mode(&store.dir), 0o700);
@@ -753,7 +698,7 @@ mod tests {
     fn init_creates_a_secp256k1_key() {
         let store = TempStore::new("k256");
         let id = "test-local-k1";
-        store.init(id, KeyAlgorithm::Secp256k1, None).unwrap();
+        store.init(id, KeyAlgorithm::Secp256k1).unwrap();
         let key = store.load(id).unwrap();
         assert_eq!(key.algorithm(), KeyAlgorithm::Secp256k1);
         let signature = key.sign_digest(&DIGEST).unwrap();
@@ -768,16 +713,67 @@ mod tests {
     }
 
     #[test]
+    fn local_cli_accepts_explicit_rsa_algorithms_only() {
+        use clap::Parser;
+
+        for algorithm in ["rsa-pss-2048", "rsa-pss-3072", "rsa-pss-4096"] {
+            for command in ["init", "import"] {
+                let mut args = vec![
+                    "microtun-signer",
+                    "local",
+                    command,
+                    "--key-id",
+                    "rsa-key",
+                    "--algorithm",
+                    algorithm,
+                ];
+                if command == "import" {
+                    args.extend(["--pem", "key.pem"]);
+                }
+                assert!(crate::Cli::try_parse_from(args).is_ok());
+            }
+        }
+        for algorithm in ["rsa-pss", "rsa-pss-1024", "rsa-pss-8192"] {
+            assert!(
+                crate::Cli::try_parse_from([
+                    "microtun-signer",
+                    "local",
+                    "init",
+                    "--key-id",
+                    "rsa-key",
+                    "--algorithm",
+                    algorithm,
+                ])
+                .is_err()
+            );
+        }
+        assert!(
+            crate::Cli::try_parse_from([
+                "microtun-signer",
+                "local",
+                "init",
+                "--key-id",
+                "rsa-key",
+                "--algorithm",
+                "rsa-pss-2048",
+                "--rsa-bits",
+                "2048",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn init_creates_an_rsa_pss_key() {
         let store = TempStore::new("rsa");
         let id = "test-local-rsa";
-        store.init(id, KeyAlgorithm::RsaPss, Some(2048)).unwrap();
+        store.init(id, KeyAlgorithm::RsaPss2048).unwrap();
         let key = store.load(id).unwrap();
-        assert_eq!(key.algorithm(), KeyAlgorithm::RsaPss);
-        assert_eq!(rsa_bits_of(&key), Some(2048));
+        assert_eq!(key.algorithm(), KeyAlgorithm::RsaPss2048);
         let signature = key.sign_digest(&DIGEST).unwrap();
         assert_eq!(signature.len(), 256);
         let public = RsaPublicKey::from_public_key_pem(&public_pem(&key).unwrap()).unwrap();
+        assert_eq!(public.n().bits(), 2048);
         RsaPssVerifyingKey::<Sha256>::new(public)
             .verify_prehash(
                 &DIGEST,
@@ -787,30 +783,91 @@ mod tests {
 
         // An existing key satisfies a matching request and refuses others.
         assert_eq!(
-            store.init(id, KeyAlgorithm::RsaPss, Some(2048)).unwrap(),
+            store.init(id, KeyAlgorithm::RsaPss2048).unwrap(),
             Outcome::AlreadyPresent
         );
-        assert_eq!(
-            store.init(id, KeyAlgorithm::RsaPss, None).unwrap(),
-            Outcome::AlreadyPresent
-        );
-        assert!(store.init(id, KeyAlgorithm::RsaPss, Some(3072)).is_err());
-        assert!(store.init(id, KeyAlgorithm::RsaPss, Some(1024)).is_err());
+        assert!(store.init(id, KeyAlgorithm::RsaPss3072).is_err());
+        assert!(store.init(id, KeyAlgorithm::RsaPss4096).is_err());
+    }
+
+    #[test]
+    fn rsa_import_and_list_use_the_actual_modulus_size() {
+        let store = TempStore::new("rsa-import");
+        let fixtures = [
+            (
+                KeyAlgorithm::RsaPss2048,
+                include_str!("../tests/fixtures/test-rsa-pss-scrypt.pem"),
+            ),
+            (
+                KeyAlgorithm::RsaPss3072,
+                include_str!("../tests/fixtures/test-rsa-pss-3072-scrypt.pem"),
+            ),
+            (
+                KeyAlgorithm::RsaPss4096,
+                include_str!("../tests/fixtures/test-rsa-pss-4096-scrypt.pem"),
+            ),
+        ];
+        let mut expected = Vec::new();
+        for (algorithm, encrypted) in fixtures {
+            let private =
+                RsaPrivateKey::from_pkcs8_encrypted_pem(encrypted, b"test-passphrase").unwrap();
+            let pkcs8 = private.to_pkcs8_pem(LineEnding::LF).unwrap();
+            let pkcs1 = private.to_pkcs1_pem(LineEnding::LF).unwrap();
+            for pem in [pkcs8.as_str(), pkcs1.as_str()] {
+                for (other, _) in fixtures {
+                    if other != algorithm {
+                        assert!(store.import("wrong-size", other, pem).is_err());
+                    }
+                }
+                assert_eq!(parse_import(algorithm, pem).unwrap().algorithm(), algorithm);
+            }
+            let id = algorithm.as_str();
+            assert_eq!(
+                store.import(id, algorithm, &pkcs1).unwrap(),
+                Outcome::Created
+            );
+            assert_eq!(
+                store.import(id, algorithm, &pkcs8).unwrap(),
+                Outcome::AlreadyPresent
+            );
+            let key = store.load(id).unwrap();
+            assert_eq!(key.algorithm(), algorithm);
+            let signature = key.sign_digest(&DIGEST).unwrap();
+            assert_eq!(signature.len(), algorithm.rsa_bits().unwrap() / 8);
+            let public = RsaPublicKey::from_public_key_pem(&public_pem(&key).unwrap()).unwrap();
+            RsaPssVerifyingKey::<Sha256>::new(public)
+                .verify_prehash(
+                    &DIGEST,
+                    &RsaPssSignature::try_from(signature.as_slice()).unwrap(),
+                )
+                .unwrap();
+            expected.push((id.to_owned(), algorithm));
+        }
+        assert_eq!(store.list().unwrap(), expected);
+        assert!(!store.private_path("wrong-size").exists());
+    }
+
+    #[test]
+    fn unsupported_rsa_modulus_sizes_are_refused() {
+        let private = RsaPrivateKey::new(&mut OsRng, 1024).unwrap();
+        let pkcs8 = private.to_pkcs8_pem(LineEnding::LF).unwrap();
+        assert!(parse_stored(&pkcs8).is_err());
+        assert!(parse_import(KeyAlgorithm::RsaPss2048, &pkcs8).is_err());
     }
 
     #[test]
     fn init_never_replaces_an_existing_key() {
         let store = TempStore::new("idempotent");
         let id = "test-local-key";
-        store.init(id, KeyAlgorithm::P256, None).unwrap();
+        store.init(id, KeyAlgorithm::P256).unwrap();
         let before = fs::read_to_string(store.private_path(id)).unwrap();
 
         assert_eq!(
-            store.init(id, KeyAlgorithm::P256, None).unwrap(),
+            store.init(id, KeyAlgorithm::P256).unwrap(),
             Outcome::AlreadyPresent
         );
         let error = store
-            .init(id, KeyAlgorithm::Secp256k1, None)
+            .init(id, KeyAlgorithm::Secp256k1)
             .unwrap_err()
             .to_string();
         assert!(
@@ -821,7 +878,7 @@ mod tests {
 
         // A missing public-key file is derived again.
         fs::remove_file(store.public_path(id)).unwrap();
-        store.init(id, KeyAlgorithm::P256, None).unwrap();
+        store.init(id, KeyAlgorithm::P256).unwrap();
         assert_eq!(
             fs::read_to_string(store.public_path(id)).unwrap(),
             public_pem(&store.load(id).unwrap()).unwrap()
@@ -835,7 +892,7 @@ mod tests {
         store.prepare_dir().unwrap();
         let created = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
-                .map(|_| scope.spawn(|| store.init(id, KeyAlgorithm::P256, None).unwrap()))
+                .map(|_| scope.spawn(|| store.init(id, KeyAlgorithm::P256).unwrap()))
                 .collect();
             handles
                 .into_iter()
@@ -866,9 +923,7 @@ mod tests {
     fn keys_without_local_in_the_id_can_be_created_imported_loaded_and_listed() {
         let store = TempStore::new("arbitrary-ids");
         assert_eq!(
-            store
-                .init("firmware-prod", KeyAlgorithm::P256, None)
-                .unwrap(),
+            store.init("firmware-prod", KeyAlgorithm::P256).unwrap(),
             Outcome::Created
         );
         assert_eq!(
@@ -984,7 +1039,7 @@ mod tests {
         );
         assert!(
             store
-                .import("test-local-rsa", KeyAlgorithm::RsaPss, &p256)
+                .import("test-local-rsa", KeyAlgorithm::RsaPss2048, &p256)
                 .is_err()
         );
         let sec1_p256 = p256::SecretKey::random(&mut OsRng)
@@ -1009,7 +1064,7 @@ mod tests {
 
         let store = TempStore::new("perms");
         let id = "test-local-key";
-        store.init(id, KeyAlgorithm::P256, None).unwrap();
+        store.init(id, KeyAlgorithm::P256).unwrap();
 
         let path = store.private_path(id);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
@@ -1019,7 +1074,7 @@ mod tests {
 
         fs::set_permissions(&store.dir, fs::Permissions::from_mode(0o770)).unwrap();
         assert!(store.load(id).is_err());
-        assert!(store.init(id, KeyAlgorithm::P256, None).is_err());
+        assert!(store.init(id, KeyAlgorithm::P256).is_err());
         fs::set_permissions(&store.dir, fs::Permissions::from_mode(0o700)).unwrap();
 
         // A symlinked key file is not followed.

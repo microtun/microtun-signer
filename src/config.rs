@@ -12,6 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
 use serde::Deserialize;
 
 const CONFIG_API_VERSION_ID: &str = "microtun.dev/v1alpha1";
@@ -100,6 +101,9 @@ pub struct KeyConfig {
     pub algorithm: KeyAlgorithm,
     #[serde(rename = "PEMPath")]
     pub pem_path: PathBuf,
+    /// Authoritative, persistent leaf journal; required only for LMS.
+    #[serde(rename = "LMSStatePath", default)]
+    pub lms_state_path: Option<PathBuf>,
     #[serde(rename = "State", default)]
     pub state: KeyState,
     // Accepted only to produce an explicit migration error. Key passphrases
@@ -119,14 +123,28 @@ pub struct KeyringConfig {
     pub keys: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum KeyAlgorithm {
     #[serde(alias = "secp256r1")]
+    #[value(alias = "secp256r1")]
     P256,
     Secp256k1,
-    #[serde(rename = "rsa-pss")]
-    RsaPss,
+    #[serde(rename = "rsa-pss-2048")]
+    #[value(name = "rsa-pss-2048")]
+    RsaPss2048,
+    #[serde(rename = "rsa-pss-3072")]
+    #[value(name = "rsa-pss-3072")]
+    RsaPss3072,
+    #[serde(rename = "rsa-pss-4096")]
+    #[value(name = "rsa-pss-4096")]
+    RsaPss4096,
+    #[serde(rename = "lms-sha256-m32-h5-w4")]
+    #[value(name = "lms-sha256-m32-h5-w4")]
+    LmsSha256M32H5W4,
+    #[serde(rename = "lms-sha256-m32-h10-w4", alias = "lms")]
+    #[value(name = "lms-sha256-m32-h10-w4", alias = "lms")]
+    LmsSha256M32H10W4,
 }
 
 impl KeyAlgorithm {
@@ -134,7 +152,24 @@ impl KeyAlgorithm {
         match self {
             Self::P256 => "p256",
             Self::Secp256k1 => "secp256k1",
-            Self::RsaPss => "rsa-pss",
+            Self::RsaPss2048 => "rsa-pss-2048",
+            Self::RsaPss3072 => "rsa-pss-3072",
+            Self::RsaPss4096 => "rsa-pss-4096",
+            Self::LmsSha256M32H5W4 => "lms-sha256-m32-h5-w4",
+            Self::LmsSha256M32H10W4 => "lms-sha256-m32-h10-w4",
+        }
+    }
+
+    pub const fn is_lms(self) -> bool {
+        matches!(self, Self::LmsSha256M32H5W4 | Self::LmsSha256M32H10W4)
+    }
+
+    pub const fn rsa_bits(self) -> Option<usize> {
+        match self {
+            Self::P256 | Self::Secp256k1 | Self::LmsSha256M32H5W4 | Self::LmsSha256M32H10W4 => None,
+            Self::RsaPss2048 => Some(2048),
+            Self::RsaPss3072 => Some(3072),
+            Self::RsaPss4096 => Some(4096),
         }
     }
 }
@@ -347,7 +382,18 @@ impl Config {
             bail!("at least one [[Key]] must be configured");
         }
         let mut key_ids = HashSet::with_capacity(self.keys.len());
+        let mut lms_state_paths = HashSet::new();
         for key in &self.keys {
+            match (&key.lms_state_path, key.algorithm.is_lms()) {
+                (Some(path), true) if path.is_absolute() && path != &key.pem_path => {
+                    if !lms_state_paths.insert(path) {
+                        bail!("duplicate Key.LMSStatePath {}", path.display());
+                    }
+                }
+                (None, false) => {}
+                (_, true) => bail!("LMS keys require a distinct absolute Key.LMSStatePath"),
+                (Some(_), false) => bail!("Key.LMSStatePath is only supported for LMS keys"),
+            }
             if !valid_key_id(&key.id) {
                 bail!("Key.ID must match [A-Za-z0-9._-]{{1,128}}");
             }
@@ -846,9 +892,25 @@ Keys = ["test-key"]
         let config: Config = toml::from_str(&secp).unwrap();
         assert_eq!(config.keys[0].algorithm, KeyAlgorithm::Secp256k1);
 
-        let rsa_pss = text.replace("Algorithm = \"p256\"", "Algorithm = \"rsa-pss\"");
-        let config: Config = toml::from_str(&rsa_pss).unwrap();
-        assert_eq!(config.keys[0].algorithm, KeyAlgorithm::RsaPss);
+        for (name, algorithm, bits) in [
+            ("rsa-pss-2048", KeyAlgorithm::RsaPss2048, 2048),
+            ("rsa-pss-3072", KeyAlgorithm::RsaPss3072, 3072),
+            ("rsa-pss-4096", KeyAlgorithm::RsaPss4096, 4096),
+        ] {
+            let rsa_pss = text.replace("Algorithm = \"p256\"", &format!("Algorithm = \"{name}\""));
+            let config: Config = toml::from_str(&rsa_pss).unwrap();
+            assert_eq!(config.keys[0].algorithm, algorithm);
+            assert_eq!(algorithm.as_str(), name);
+            assert_eq!(algorithm.rsa_bits(), Some(bits));
+            assert_eq!(KeyAlgorithm::from_str(name, false).unwrap(), algorithm);
+        }
+
+        for name in ["rsa-pss", "rsa-pss-1024", "rsa-pss-8192"] {
+            let unsupported =
+                text.replace("Algorithm = \"p256\"", &format!("Algorithm = \"{name}\""));
+            assert!(toml::from_str::<Config>(&unsupported).is_err());
+            assert!(KeyAlgorithm::from_str(name, false).is_err());
+        }
 
         let secp256r1 = text.replace("Algorithm = \"p256\"", "Algorithm = \"secp256r1\"");
         let config: Config = toml::from_str(&secp256r1).unwrap();
@@ -885,7 +947,7 @@ Keys = ["test-key"]
     }
 
     #[test]
-    fn legacy_server_socket_fields_are_rejected() {
+    fn unknown_server_socket_fields_are_rejected() {
         let text = base_config(
             r#"[[Identity]]
 ID = "maintainer"
@@ -907,7 +969,7 @@ Keys = ["test-key"]
     }
 
     #[test]
-    fn legacy_unlock_block_is_rejected() {
+    fn unknown_unlock_block_is_rejected() {
         let text = base_config(
             r#"[[Identity]]
 ID = "maintainer"

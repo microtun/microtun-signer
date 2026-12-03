@@ -18,7 +18,20 @@ key files are regular files (not symlinks), are owned by root or the service
 user, are not group-writable, and are not accessible by other users.
 
 Keys must be encrypted with PBES2/AES-256 and a strong KDF; weaker files are
-refused at startup. For example:
+refused at startup. To generate a fresh encrypted key using the installed CLI:
+
+  sudo microtun-signer generate -a p256 \
+    -o /etc/microtun-signer/firmware-signing-key.encrypted.pem
+  sudo chown root:microtun-signer /etc/microtun-signer/firmware-signing-key.encrypted.pem
+  sudo chmod 0640 /etc/microtun-signer/firmware-signing-key.encrypted.pem
+
+The command prompts for and confirms the passphrase with hidden input. It
+creates a new mode-0600 PKCS#8 PEM using AES-256-CBC and scrypt, refusing to
+replace any existing file. Supported -a values are p256 (alias secp256r1),
+secp256k1, rsa-pss-2048, rsa-pss-3072 and rsa-pss-4096. Set Algorithm and
+PEMPath in config.toml to match the generated key.
+
+Alternatively, to encrypt an existing private key with OpenSSL:
 
   openssl pkcs8 -topk8 -v2 aes-256-cbc -scrypt \
     -scrypt_N 16384 -scrypt_r 8 -scrypt_p 8 \
@@ -26,6 +39,11 @@ refused at startup. For example:
 
 (PBKDF2-HMAC-SHA-256 with at least 600000 iterations is also accepted:
 -v2prf hmacWithSHA256 -iter 600000.)
+
+RSA signing keys must specify Algorithm = "rsa-pss-2048", "rsa-pss-3072",
+or "rsa-pss-4096" in config.toml, matching the actual key size. When upgrading
+from the former "rsa-pss" identifier, update the configuration before starting
+the service; existing keys of supported sizes do not need to be regenerated.
 
 Signing-key passphrases are intentionally not systemd credentials. Every active
 key starts locked after service startup.
@@ -140,3 +158,16 @@ After configuring the TOML, signing key file, and OAuth systemd credential:
 The package installs a single /usr/bin/microtun-signer executable. Use its
 `serve`, `unlock`, `sign`, `public-key`, and `logout` subcommands for service,
 management, signing, and public-key retrieval operations.
+
+LMS keys
+---------------------
+
+Generate with `microtun-signer generate -a lms-sha256-m32-h10-w4 -o key.pem`.
+The command also produces key.pem.state. Move the state journal into
+/var/lib/microtun-signer (systemd StateDirectory, mode 0700); make it owned by
+microtun-signer with mode 0600. Configure its absolute path as LMSStatePath
+in the LMS [[Key]] block, and install the PEM as for classical keys. Never
+copy, reset, restore, or replace a used journal, including VM snapshots.
+Retire the key if state is lost, uncertain, or exhausted. See README.md
+for parameter sets, wire format, and security limitations. Software LMS is
+experimental and is not an SP 800-208 compliant hardware implementation.
