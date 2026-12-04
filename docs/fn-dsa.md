@@ -56,9 +56,17 @@ OpenSSL and other generic tools will not recognize these keys.
 
 The service API is digest-only: callers send a 32-byte SHA-256 firmware
 digest. FN-DSA signs that digest in pre-hash mode (HashFN-DSA) with the
-SHA-256 hash identifier (`2.16.840.1.101.3.4.2.1`) and an **empty context
-string**. Verify against the same digest, the SHA-256 identifier, and an
-empty context; verifying the digest as a raw message fails.
+SHA-256 hash identifier (`2.16.840.1.101.3.4.2.1`) and the fixed domain
+separation context **`microtun-firmware-v1`** (20 ASCII bytes, without a
+trailing NUL). Both experimental degrees use this context, which is not
+configurable. Verify against the same digest, the SHA-256 identifier, and
+the exact context bytes. Verification with an empty or different context,
+or with the digest treated as a raw message, fails.
+
+With the `fn-dsa` crate, pass `&DomainContext(b"microtun-firmware-v1")`
+as the context and `&HASH_ID_SHA256` as the hash identifier. Signatures
+produced with the former empty context are not compatible with this profile;
+the key encodings are unchanged.
 
 The CLI returns base64 signatures; decode them before verification.
 Extract the BIT STRING payload from the exported SubjectPublicKeyInfo

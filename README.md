@@ -282,8 +282,9 @@ method.
   32-byte salt. The signature size matches the RSA modulus size. See
   [RSA-PSS verification](docs/rsa-pss.md#verification).
 - **FN-DSA:** signs the supplied digest as a SHA-256 prehash (HashFN-DSA with
-  the SHA-256 identifier) and an empty context string. Signatures use the
-  fixed-size encoding (666 or 1280 bytes). See
+  the SHA-256 identifier) and the fixed domain separation context
+  `microtun-firmware-v1`. Signatures use the fixed-size encoding (666 or
+  1280 bytes). See
   [FN-DSA verification](docs/fn-dsa.md#verification).
 
 ## Get a public key

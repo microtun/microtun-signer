@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use fn_dsa::{
-    DOMAIN_NONE, FN_DSA_LOGN_512, FN_DSA_LOGN_1024, HASH_ID_SHA256, KeyPairGenerator as _,
+    DomainContext, FN_DSA_LOGN_512, FN_DSA_LOGN_1024, HASH_ID_SHA256, KeyPairGenerator as _,
     KeyPairGeneratorStandard, SigningKey as _, SigningKey512, SigningKey1024, sign_key_size,
     signature_size, vrfy_key_size,
 };
@@ -392,7 +392,8 @@ impl UnlockedKeyMaterial {
     }
 
     /// Every algorithm signs the 32 digest bytes as a SHA-256 prehash
-    /// (FN-DSA in its pre-hash mode with the SHA-256 identifier).
+    /// (FN-DSA in pre-hash mode with the SHA-256 identifier and firmware
+    /// context).
     pub(crate) fn sign_digest(&self, digest: &[u8; 32]) -> Result<Vec<u8>, SignError> {
         match self {
             Self::FnDsa(key) => key.sign_digest(digest),
@@ -812,6 +813,9 @@ fn fn_dsa_algorithm_id(algorithm: KeyAlgorithm) -> AlgorithmIdentifierRef<'stati
     }
 }
 
+/// Fixed domain separation context shared by both experimental FN-DSA degrees.
+const FN_DSA_CONTEXT: DomainContext<'static> = DomainContext(b"microtun-firmware-v1");
+
 /// Degree-specific signing contexts, so a key of the other degree is
 /// rejected at decode time. The contexts hold tens of kilobytes of
 /// scratch space, hence the boxes.
@@ -840,15 +844,23 @@ impl FnDsaSigner {
         }
     }
 
-    /// HashFN-DSA over a SHA-256 digest, with an empty context string.
+    /// HashFN-DSA over a SHA-256 digest, with the fixed firmware context.
     fn sign_digest(&mut self, digest: &[u8; 32], signature: &mut [u8]) -> Option<()> {
         match self {
-            Self::Degree512(key) => {
-                key.sign(&mut OsRng, &DOMAIN_NONE, &HASH_ID_SHA256, digest, signature)
-            }
-            Self::Degree1024(key) => {
-                key.sign(&mut OsRng, &DOMAIN_NONE, &HASH_ID_SHA256, digest, signature)
-            }
+            Self::Degree512(key) => key.sign(
+                &mut OsRng,
+                &FN_DSA_CONTEXT,
+                &HASH_ID_SHA256,
+                digest,
+                signature,
+            ),
+            Self::Degree1024(key) => key.sign(
+                &mut OsRng,
+                &FN_DSA_CONTEXT,
+                &HASH_ID_SHA256,
+                digest,
+                signature,
+            ),
         }
     }
 }
@@ -983,23 +995,18 @@ mod tests {
         algorithm: KeyAlgorithm,
         public: &[u8],
         signature: &[u8],
+        context: &DomainContext<'_>,
         hash_id: &fn_dsa::HashIdentifier,
         message: &[u8],
     ) -> bool {
         use fn_dsa::{VerifyingKey as _, VerifyingKey512, VerifyingKey1024};
         match algorithm {
-            KeyAlgorithm::FnDsa512Exp => VerifyingKey512::decode(public).unwrap().verify(
-                signature,
-                &DOMAIN_NONE,
-                hash_id,
-                message,
-            ),
-            KeyAlgorithm::FnDsa1024Exp => VerifyingKey1024::decode(public).unwrap().verify(
-                signature,
-                &DOMAIN_NONE,
-                hash_id,
-                message,
-            ),
+            KeyAlgorithm::FnDsa512Exp => VerifyingKey512::decode(public)
+                .unwrap()
+                .verify(signature, context, hash_id, message),
+            KeyAlgorithm::FnDsa1024Exp => VerifyingKey1024::decode(public)
+                .unwrap()
+                .verify(signature, context, hash_id, message),
             _ => unreachable!(),
         }
     }
@@ -1043,6 +1050,7 @@ mod tests {
             assert!(RsaPublicKey::from_public_key_pem(&public_pem).is_err());
 
             let digest = [0x5a; 32];
+            let context = DomainContext(b"microtun-firmware-v1");
             for _ in 0..2 {
                 let signature = key.sign_digest(&digest).unwrap();
                 assert_eq!(signature.len(), signature_len);
@@ -1050,6 +1058,7 @@ mod tests {
                     algorithm,
                     public,
                     &signature,
+                    &context,
                     &HASH_ID_SHA256,
                     &digest
                 ));
@@ -1057,14 +1066,27 @@ mod tests {
                     algorithm,
                     public,
                     &signature,
+                    &context,
                     &HASH_ID_SHA256,
                     &[0xa5; 32]
                 ));
+                // Signatures are bound to the exact firmware context.
+                for wrong_context in [fn_dsa::DOMAIN_NONE, DomainContext(b"microtun-firmware-v2")] {
+                    assert!(!fn_dsa_verify(
+                        algorithm,
+                        public,
+                        &signature,
+                        &wrong_context,
+                        &HASH_ID_SHA256,
+                        &digest
+                    ));
+                }
                 // The digest is a SHA-256 prehash, not a raw message.
                 assert!(!fn_dsa_verify(
                     algorithm,
                     public,
                     &signature,
+                    &context,
                     &fn_dsa::HASH_ID_RAW,
                     &digest
                 ));
@@ -1138,6 +1160,7 @@ mod tests {
                             key.algorithm(),
                             &key.public,
                             &signature,
+                            &DomainContext(b"microtun-firmware-v1"),
                             &HASH_ID_SHA256,
                             &digest
                         ));
