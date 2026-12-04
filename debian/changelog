@@ -1,8 +1,15 @@
-microtun-signer (0.14.0) UNRELEASED; urgency=medium
+microtun-signer (0.15.0) UNRELEASED; urgency=medium
+
+  * Add post quantum crypto support (fn-dsa).
+  * Add generate subcommand for minting keys.
+
+ -- Damian Peckett <damian@pecke.tt>  Fri, 04 Dec 2026 16:24:17 +0100
+
+microtun-signer (0.14.0) unstable; urgency=medium
 
   * Tighten up browser auth. 
 
- -- Damian Peckett <damian@pecke.tt>  Thu, 12 Nov 2026 00:15:30 +0100
+ -- Damian Peckett <damian@pecke.tt>  Fri, 04 Dec 2026 16:24:05 +0100
 
 microtun-signer (0.13.0) unstable; urgency=medium
 
