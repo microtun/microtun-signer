@@ -159,15 +159,12 @@ The package installs a single /usr/bin/microtun-signer executable. Use its
 `serve`, `unlock`, `sign`, `public-key`, and `logout` subcommands for service,
 management, signing, and public-key retrieval operations.
 
-LMS keys
+FN-DSA keys
 ---------------------
 
-Generate with `microtun-signer generate -a lms-sha256-m32-h10-w4 -o key.pem`.
-The command also produces key.pem.state. Move the state journal into
-/var/lib/microtun-signer (systemd StateDirectory, mode 0700); make it owned by
-microtun-signer with mode 0600. Configure its absolute path as LMSStatePath
-in the LMS [[Key]] block, and install the PEM as for classical keys. Never
-copy, reset, restore, or replace a used journal, including VM snapshots.
-Retire the key if state is lost, uncertain, or exhausted. See README.md
-for parameter sets, wire format, and security limitations. Software LMS is
-experimental and is not an SP 800-208 compliant hardware implementation.
+The fn-dsa-512-exp and fn-dsa-1024-exp algorithms are stateless and are
+generated, installed, and unlocked like any other key, for example
+`microtun-signer generate -a fn-dsa-512-exp -o key.pem`. They implement a
+pre-standard FN-DSA draft: keys and signatures may not interoperate with the
+final FIPS 206 or with later versions of this package. See README.md for
+encodings and limitations.

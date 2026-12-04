@@ -1,18 +1,20 @@
 use std::{
     collections::HashMap,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Mutex, RwLock},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use getrandom::SysRng;
-use hybrid_array::{Array, sizes::U56};
+use fn_dsa::{
+    DOMAIN_NONE, FN_DSA_LOGN_512, FN_DSA_LOGN_1024, HASH_ID_SHA256, KeyPairGenerator as _,
+    KeyPairGeneratorStandard, SigningKey as _, SigningKey512, SigningKey1024, sign_key_size,
+    signature_size, vrfy_key_size,
+};
 use k256::ecdsa::{
     Signature as Secp256k1Signature, SigningKey as Secp256k1SigningKey,
     signature::hazmat::PrehashSigner,
 };
-use lms_signature::{lms, ots::LmsOtsSha256N32W4};
 use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
 use pkcs8::{
     AlgorithmIdentifierRef, DecodePrivateKey, EncodePrivateKey, EncodePublicKey,
@@ -30,10 +32,7 @@ use rsa::{
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::{
-    config::{KeyAlgorithm, KeyConfig, KeyState, KeyringConfig},
-    state::{self, Journal},
-};
+use crate::config::{KeyAlgorithm, KeyConfig, KeyState, KeyringConfig};
 
 /// All configured signing keys, in configuration order.
 pub struct KeyStore {
@@ -266,7 +265,6 @@ pub struct KeyMaterial {
     algorithm: KeyAlgorithm,
     state: KeyState,
     encrypted_pem: Zeroizing<String>,
-    lms_state_path: Option<PathBuf>,
     unlocked: RwLock<Option<UnlockedKeyMaterial>>,
 }
 
@@ -280,15 +278,15 @@ pub(crate) enum UnlockedKeyMaterial {
     RsaPss2048(RsaPssSigningKey<Sha256>),
     RsaPss3072(RsaPssSigningKey<Sha256>),
     RsaPss4096(RsaPssSigningKey<Sha256>),
-    Lms(LmsKey),
+    FnDsa(FnDsaKey),
 }
 
 impl UnlockedKeyMaterial {
     /// Generate fresh key material using the operating system's RNG.
     pub(crate) fn generate(algorithm: KeyAlgorithm) -> Result<Self> {
         Ok(match algorithm {
-            KeyAlgorithm::LmsSha256M32H5W4 | KeyAlgorithm::LmsSha256M32H10W4 => {
-                Self::Lms(LmsKey::generate(algorithm)?)
+            KeyAlgorithm::FnDsa512Exp | KeyAlgorithm::FnDsa1024Exp => {
+                Self::FnDsa(FnDsaKey::generate(algorithm)?)
             }
             KeyAlgorithm::P256 => Self::P256(P256SigningKey::random(&mut OsRng)),
             KeyAlgorithm::Secp256k1 => Self::Secp256k1(Secp256k1SigningKey::random(&mut OsRng)),
@@ -311,7 +309,7 @@ impl UnlockedKeyMaterial {
             bail!("empty passphrase refused");
         }
         let der = match self {
-            Self::Lms(key) => key.private_der(),
+            Self::FnDsa(key) => key.private_der(),
             Self::P256(key) => key.to_pkcs8_der(),
             Self::Secp256k1(key) => key.to_pkcs8_der(),
             Self::RsaPss2048(key) | Self::RsaPss3072(key) | Self::RsaPss4096(key) => {
@@ -360,7 +358,7 @@ impl UnlockedKeyMaterial {
 
     pub(crate) const fn algorithm(&self) -> KeyAlgorithm {
         match self {
-            Self::Lms(key) => key.algorithm(),
+            Self::FnDsa(key) => key.algorithm(),
             Self::P256(_) => KeyAlgorithm::P256,
             Self::Secp256k1(_) => KeyAlgorithm::Secp256k1,
             Self::RsaPss2048(_) => KeyAlgorithm::RsaPss2048,
@@ -372,7 +370,7 @@ impl UnlockedKeyMaterial {
     /// PEM-encoded SubjectPublicKeyInfo, always newline-terminated.
     pub(crate) fn public_key_pem(&self) -> Option<String> {
         let mut pem = match self {
-            Self::Lms(key) => key.public_pem()?,
+            Self::FnDsa(key) => key.public_pem()?,
             Self::P256(signing_key) => signing_key
                 .verifying_key()
                 .to_public_key_pem(LineEnding::LF)
@@ -393,11 +391,11 @@ impl UnlockedKeyMaterial {
         Some(pem)
     }
 
-    /// ECDSA/RSA-PSS sign a SHA-256 prehash; LMS signs the 32 digest
-    /// bytes as its message using the RFC 8554 message hash.
+    /// Every algorithm signs the 32 digest bytes as a SHA-256 prehash
+    /// (FN-DSA in its pre-hash mode with the SHA-256 identifier).
     pub(crate) fn sign_digest(&self, digest: &[u8; 32]) -> Result<Vec<u8>, SignError> {
         match self {
-            Self::Lms(key) => key.sign_digest(digest),
+            Self::FnDsa(key) => key.sign_digest(digest),
             Self::P256(signing_key) => {
                 let signature: P256Signature = signing_key
                     .sign_prehash(digest)
@@ -468,15 +466,11 @@ impl KeyMaterial {
             )
         })?;
 
-        if config.algorithm.is_lms() != config.lms_state_path.is_some() {
-            bail!("LMSStatePath is required exactly for LMS keys");
-        }
         Ok(Self {
             id: config.id.clone(),
             algorithm: config.algorithm,
             state: config.state,
             encrypted_pem: pem,
-            lms_state_path: config.lms_state_path.clone(),
             unlocked: RwLock::new(None),
         })
     }
@@ -493,7 +487,6 @@ impl KeyMaterial {
             algorithm,
             state: KeyState::Active,
             encrypted_pem: Zeroizing::new(pem.to_owned()),
-            lms_state_path: None,
             unlocked: RwLock::new(None),
         }
     }
@@ -552,17 +545,10 @@ impl KeyMaterial {
         let pem = self.encrypted_pem.as_str();
         let passphrase = passphrase.as_bytes();
         match self.algorithm {
-            KeyAlgorithm::LmsSha256M32H5W4 | KeyAlgorithm::LmsSha256M32H10W4 => {
-                let state = self
-                    .lms_state_path
-                    .as_deref()
-                    .ok_or(UnlockError::InvalidPassphrase)?;
-                return LmsKey::decrypt(self.algorithm, pem, passphrase, state)
-                    .map(UnlockedKeyMaterial::Lms)
-                    .map_err(|error| {
-                        tracing::warn!(key_id = %self.id, %error, "LMS unlock failed");
-                        UnlockError::InvalidPassphrase
-                    });
+            KeyAlgorithm::FnDsa512Exp | KeyAlgorithm::FnDsa1024Exp => {
+                return FnDsaKey::decrypt(self.algorithm, pem, passphrase)
+                    .map(UnlockedKeyMaterial::FnDsa)
+                    .map_err(|_| UnlockError::InvalidPassphrase);
             }
             KeyAlgorithm::P256 => P256SigningKey::from_pkcs8_encrypted_pem(pem, passphrase)
                 .map(UnlockedKeyMaterial::P256),
@@ -797,164 +783,159 @@ fn load_credential_from(directory: &Path, name: &str, label: &str) -> Result<Zer
     Ok(value)
 }
 
-const HSS_LMS_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.3.17");
+/// Unregistered, provisional OIDs for this signer's experimental FN-DSA keys.
+///
+/// NIST has not yet assigned FN-DSA OIDs, and the `fn-dsa` crate implements
+/// a best guess at the unpublished FIPS 206 draft. These identifiers are only
+/// meaningful between this signer and its verifiers; they will not be reused
+/// once standard OIDs exist, which will come with new algorithm names.
+const FN_DSA_512_EXP_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.9999.206.512");
+const FN_DSA_1024_EXP_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.9999.206.1024");
 
-type H5 = lms::LmsSha256M32H5<LmsOtsSha256N32W4>;
-type H10 = lms::LmsSha256M32H10<LmsOtsSha256N32W4>;
+fn fn_dsa_logn(algorithm: KeyAlgorithm) -> u32 {
+    match algorithm {
+        KeyAlgorithm::FnDsa512Exp => FN_DSA_LOGN_512,
+        KeyAlgorithm::FnDsa1024Exp => FN_DSA_LOGN_1024,
+        _ => unreachable!("FN-DSA parameters requested for another algorithm"),
+    }
+}
 
-fn lms_algorithm_id() -> AlgorithmIdentifierRef<'static> {
+fn fn_dsa_algorithm_id(algorithm: KeyAlgorithm) -> AlgorithmIdentifierRef<'static> {
+    let oid = match algorithm {
+        KeyAlgorithm::FnDsa512Exp => FN_DSA_512_EXP_OID,
+        KeyAlgorithm::FnDsa1024Exp => FN_DSA_1024_EXP_OID,
+        _ => unreachable!("FN-DSA parameters requested for another algorithm"),
+    };
     AlgorithmIdentifierRef {
-        oid: HSS_LMS_OID,
+        oid,
         parameters: None,
     }
 }
 
-fn lms_capacity(algorithm: KeyAlgorithm) -> u32 {
-    match algorithm {
-        KeyAlgorithm::LmsSha256M32H5W4 => <H5 as lms::LmsMode>::LEAVES,
-        KeyAlgorithm::LmsSha256M32H10W4 => <H10 as lms::LmsMode>::LEAVES,
-        _ => unreachable!("LMS parameters requested for another algorithm"),
-    }
+/// Degree-specific signing contexts, so a key of the other degree is
+/// rejected at decode time. The contexts hold tens of kilobytes of
+/// scratch space, hence the boxes.
+enum FnDsaSigner {
+    Degree512(Box<SigningKey512>),
+    Degree1024(Box<SigningKey1024>),
 }
 
-enum LmsBackend {
-    H5(lms::SigningKey<H5>),
-    H10(lms::SigningKey<H10>),
-}
-
-impl LmsBackend {
-    fn from_seed(algorithm: KeyAlgorithm, id: [u8; 16], seed: &[u8]) -> Result<Self> {
+impl FnDsaSigner {
+    fn decode(algorithm: KeyAlgorithm, private: &[u8]) -> Option<Self> {
         match algorithm {
-            KeyAlgorithm::LmsSha256M32H5W4 => {
-                lms::SigningKey::<H5>::new_from_seed(id, seed).map(Self::H5)
+            KeyAlgorithm::FnDsa512Exp => {
+                SigningKey512::decode(private).map(|key| Self::Degree512(Box::new(key)))
             }
-            KeyAlgorithm::LmsSha256M32H10W4 => {
-                lms::SigningKey::<H10>::new_from_seed(id, seed).map(Self::H10)
+            KeyAlgorithm::FnDsa1024Exp => {
+                SigningKey1024::decode(private).map(|key| Self::Degree1024(Box::new(key)))
             }
-            _ => unreachable!("LMS parameters requested for another algorithm"),
+            _ => None,
         }
-        .map_err(|error| anyhow::anyhow!("LMS key generation failed: {error:?}"))
     }
 
-    fn from_checkpoint(algorithm: KeyAlgorithm, checkpoint: &[u8]) -> Result<Self> {
-        match algorithm {
-            KeyAlgorithm::LmsSha256M32H5W4 => {
-                lms::SigningKey::<H5>::from_checkpoint(checkpoint).map(Self::H5)
-            }
-            KeyAlgorithm::LmsSha256M32H10W4 => {
-                lms::SigningKey::<H10>::from_checkpoint(checkpoint).map(Self::H10)
-            }
-            _ => unreachable!("LMS parameters requested for another algorithm"),
-        }
-        .map_err(|error| anyhow::anyhow!("invalid LMS checkpoint: {error:?}"))
-    }
-
-    fn checkpoint(&self) -> Zeroizing<Vec<u8>> {
+    fn to_verifying_key(&self, public: &mut [u8]) {
         match self {
-            Self::H5(key) => Zeroizing::new(key.checkpoint().to_vec()),
-            Self::H10(key) => Zeroizing::new(key.checkpoint().to_vec()),
+            Self::Degree512(key) => key.to_verifying_key(public),
+            Self::Degree1024(key) => key.to_verifying_key(public),
         }
     }
 
-    fn q(&self) -> u32 {
+    /// HashFN-DSA over a SHA-256 digest, with an empty context string.
+    fn sign_digest(&mut self, digest: &[u8; 32], signature: &mut [u8]) -> Option<()> {
         match self {
-            Self::H5(key) => key.q(),
-            Self::H10(key) => key.q(),
-        }
-    }
-
-    fn public_bytes(&self) -> [u8; 60] {
-        let raw: Array<u8, U56> = match self {
-            Self::H5(key) => key.public().into(),
-            Self::H10(key) => key.public().into(),
-        };
-        let mut hss = [0; 60];
-        hss[..4].copy_from_slice(&1u32.to_be_bytes());
-        hss[4..].copy_from_slice(&raw);
-        hss
-    }
-
-    fn sign(
-        &mut self,
-        digest: &[u8; 32],
-        commit: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<Vec<u8>> {
-        match self {
-            Self::H5(key) => sign_lms(key, digest, commit),
-            Self::H10(key) => sign_lms(key, digest, commit),
+            Self::Degree512(key) => {
+                key.sign(&mut OsRng, &DOMAIN_NONE, &HASH_ID_SHA256, digest, signature)
+            }
+            Self::Degree1024(key) => {
+                key.sign(&mut OsRng, &DOMAIN_NONE, &HASH_ID_SHA256, digest, signature)
+            }
         }
     }
 }
 
-fn sign_lms<M: lms::LmsMode>(
-    key: &mut lms::SigningKey<M>,
-    digest: &[u8; 32],
-    commit: &mut dyn FnMut(&[u8]) -> Result<()>,
-) -> Result<Vec<u8>> {
-    let signature = key
-        .try_sign_with_commit(&mut SysRng, digest, |checkpoint| {
-            commit(checkpoint).map_err(|error| std::io::Error::other(error.to_string()))
-        })
-        .map_err(|error| anyhow::anyhow!("LMS signing failed: {error:?}"))?;
-    let mut hss = vec![0; 4 + signature.encoded_len()];
-    signature
-        .encode_into(&mut hss[4..])
-        .map_err(|error| anyhow::anyhow!("LMS signature encoding failed: {error:?}"))?;
-    Ok(hss)
-}
-
-pub(crate) struct LmsKey {
+/// An experimental FN-DSA key (`fn-dsa-512-exp` or `fn-dsa-1024-exp`).
+///
+/// The PKCS#8 `privateKey` and SPKI `subjectPublicKey` hold the `fn-dsa`
+/// crate's canonical key encodings, unwrapped.
+pub(crate) struct FnDsaKey {
     algorithm: KeyAlgorithm,
     private: Zeroizing<Vec<u8>>,
-    public_bytes: [u8; 60],
-    // Fresh generation has no signing state; only server unlock attaches it.
-    state: Option<Mutex<Journal>>,
+    public: Vec<u8>,
+    // Signing reuses per-key precomputation and scratch space in place.
+    signer: Mutex<FnDsaSigner>,
 }
 
-impl LmsKey {
+impl FnDsaKey {
     pub(crate) fn generate(algorithm: KeyAlgorithm) -> Result<Self> {
-        let mut id = [0; 16];
-        let mut seed = Zeroizing::new([0; 32]);
-        getrandom::fill(&mut id).map_err(|_| anyhow::anyhow!("LMS RNG failed"))?;
-        getrandom::fill(&mut *seed).map_err(|_| anyhow::anyhow!("LMS RNG failed"))?;
-        Self::from_seed(algorithm, id, seed)
+        let logn = fn_dsa_logn(algorithm);
+        let mut private = Zeroizing::new(vec![0; sign_key_size(logn)]);
+        let mut public = vec![0; vrfy_key_size(logn)];
+        let mut generator = Box::<KeyPairGeneratorStandard>::default();
+        generator.keygen(logn, &mut OsRng, &mut private, &mut public);
+        let key = Self::from_private(algorithm, &private)?;
+        ensure!(
+            key.public == public,
+            "generated FN-DSA key pair is inconsistent"
+        );
+        Ok(key)
     }
 
-    fn from_seed(algorithm: KeyAlgorithm, id: [u8; 16], seed: Zeroizing<[u8; 32]>) -> Result<Self> {
-        let backend = LmsBackend::from_seed(algorithm, id, &*seed)?;
+    fn from_private(algorithm: KeyAlgorithm, private: &[u8]) -> Result<Self> {
+        let logn = fn_dsa_logn(algorithm);
+        ensure!(
+            private.len() == sign_key_size(logn),
+            "private key length does not match {}",
+            algorithm.as_str()
+        );
+        let signer = FnDsaSigner::decode(algorithm, private)
+            .ok_or_else(|| anyhow::anyhow!("invalid {} private key", algorithm.as_str()))?;
+        let mut public = vec![0; vrfy_key_size(logn)];
+        signer.to_verifying_key(&mut public);
         Ok(Self {
             algorithm,
-            private: backend.checkpoint(),
-            public_bytes: backend.public_bytes(),
-            state: None,
+            private: Zeroizing::new(private.to_vec()),
+            public,
+            signer: Mutex::new(signer),
         })
     }
 
-    fn from_private(algorithm: KeyAlgorithm, private: &[u8], state: Option<&Path>) -> Result<Self> {
-        let backend = LmsBackend::from_checkpoint(algorithm, private)?;
-        ensure!(backend.q() == 0, "initial LMS checkpoint must be unused");
-        let mut key = Self {
-            algorithm,
-            private: Zeroizing::new(private.to_vec()),
-            public_bytes: backend.public_bytes(),
-            state: None,
-        };
-        if let Some(path) = state {
-            let mut journal = Journal::open(path, key.state_header(), private, key.capacity())?;
-            let (count, checkpoint) = journal.current()?;
-            key.restore(count, &checkpoint)?;
-            key.state = Some(Mutex::new(journal));
+    /// Decode a PKCS#8 PrivateKeyInfo whose OID must match `algorithm`.
+    fn from_pkcs8_der(algorithm: KeyAlgorithm, der: &[u8]) -> Result<Self> {
+        let info = PrivateKeyInfo::try_from(der)
+            .map_err(|_| anyhow::anyhow!("invalid PKCS#8 private key"))?;
+        ensure!(
+            info.algorithm == fn_dsa_algorithm_id(algorithm),
+            "not an {} private key",
+            algorithm.as_str()
+        );
+        let key = Self::from_private(algorithm, info.private_key)?;
+        if let Some(public) = info.public_key {
+            ensure!(
+                public == key.public.as_slice(),
+                "embedded public key does not match the private key"
+            );
         }
         Ok(key)
     }
 
-    fn restore(&self, count: u32, checkpoint: &[u8]) -> Result<LmsBackend> {
-        let backend = LmsBackend::from_checkpoint(self.algorithm, checkpoint)?;
-        ensure!(
-            backend.q() == count && backend.public_bytes() == self.public_bytes,
-            "LMS checkpoint does not match signing state"
-        );
-        Ok(backend)
+    pub(crate) fn decrypt(algorithm: KeyAlgorithm, pem: &str, password: &[u8]) -> Result<Self> {
+        let (label, document) =
+            Document::from_pem(pem).map_err(|_| anyhow::anyhow!("invalid PEM encoding"))?;
+        ensure!(label == "ENCRYPTED PRIVATE KEY", "invalid PEM label");
+        let encrypted = EncryptedPrivateKeyInfo::try_from(document.as_bytes())
+            .map_err(|_| anyhow::anyhow!("invalid EncryptedPrivateKeyInfo structure"))?;
+        let plain = encrypted
+            .decrypt(password)
+            .map_err(|_| anyhow::anyhow!("decryption failed"))?;
+        Self::from_pkcs8_der(algorithm, plain.as_bytes())
+    }
+
+    /// Decode an unencrypted PKCS#8 PEM, as kept by the local key store.
+    pub(crate) fn from_pkcs8_pem(algorithm: KeyAlgorithm, pem: &str) -> Result<Self> {
+        let (label, document) =
+            SecretDocument::from_pem(pem).map_err(|_| anyhow::anyhow!("invalid PEM encoding"))?;
+        ensure!(label == "PRIVATE KEY", "expected a PRIVATE KEY PEM block");
+        Self::from_pkcs8_der(algorithm, document.as_bytes())
     }
 
     pub(crate) const fn algorithm(&self) -> KeyAlgorithm {
@@ -962,65 +943,32 @@ impl LmsKey {
     }
 
     pub(crate) fn private_der(&self) -> pkcs8::Result<SecretDocument> {
-        SecretDocument::try_from(PrivateKeyInfo::new(lms_algorithm_id(), &self.private))
+        SecretDocument::try_from(PrivateKeyInfo::new(
+            fn_dsa_algorithm_id(self.algorithm),
+            &self.private,
+        ))
     }
 
-    pub(crate) fn decrypt(
-        algorithm: KeyAlgorithm,
-        pem: &str,
-        password: &[u8],
-        state: &Path,
-    ) -> Result<Self> {
-        let (label, doc) =
-            Document::from_pem(pem).map_err(|_| anyhow::anyhow!("invalid LMS PEM"))?;
-        ensure!(label == "ENCRYPTED PRIVATE KEY", "invalid LMS PEM label");
-        let encrypted = EncryptedPrivateKeyInfo::try_from(doc.as_bytes())
-            .map_err(|_| anyhow::anyhow!("invalid encrypted LMS key"))?;
-        let plain = encrypted
-            .decrypt(password)
-            .map_err(|_| anyhow::anyhow!("LMS decryption failed"))?;
-        let info = PrivateKeyInfo::try_from(plain.as_bytes())
-            .map_err(|_| anyhow::anyhow!("invalid LMS private key"))?;
-        ensure!(
-            info.algorithm == lms_algorithm_id() && info.public_key.is_none(),
-            "invalid LMS private key format"
-        );
-        Self::from_private(algorithm, info.private_key, Some(state))
-    }
-
-    fn capacity(&self) -> u32 {
-        lms_capacity(self.algorithm)
+    pub(crate) fn private_pem(&self) -> pkcs8::Result<Zeroizing<String>> {
+        Ok(self.private_der()?.to_pem("PRIVATE KEY", LineEnding::LF)?)
     }
 
     pub(crate) fn public_pem(&self) -> Option<String> {
         let spki = SubjectPublicKeyInfoRef {
-            algorithm: lms_algorithm_id(),
-            subject_public_key: BitStringRef::new(0, &self.public_bytes).ok()?,
+            algorithm: fn_dsa_algorithm_id(self.algorithm),
+            subject_public_key: BitStringRef::new(0, &self.public).ok()?,
         };
         spki.to_pem(LineEnding::LF).ok()
     }
 
-    pub(crate) fn state_header(&self) -> [u8; state::HEADER_LEN] {
-        state::header(&self.public_bytes)
-    }
-
     pub(crate) fn sign_digest(&self, digest: &[u8; 32]) -> Result<Vec<u8>, SignError> {
-        let mut state = self
-            .state
-            .as_ref()
-            .ok_or(SignError::Failed)?
+        let mut signature = vec![0; signature_size(fn_dsa_logn(self.algorithm))];
+        self.signer
             .lock()
-            .map_err(|_| SignError::Failed)?;
-        // Restore the latest authenticated native checkpoint under the file
-        // lock. The crate returns a signature only after its durable commit.
-        state
-            .transaction(|count, checkpoint, commit| {
-                self.restore(count, checkpoint)?.sign(digest, commit)
-            })
-            .map_err(|error| {
-                tracing::error!(%error, "LMS signing transaction failed");
-                SignError::Failed
-            })
+            .map_err(|_| SignError::Failed)?
+            .sign_digest(digest, &mut signature)
+            .ok_or(SignError::Failed)?;
+        Ok(signature)
     }
 }
 
@@ -1030,92 +978,173 @@ mod tests {
     use rsa::pss::VerifyingKey as RsaPssVerifyingKey;
 
     use super::*;
-    use crate::state::tests::temp_state;
 
-    fn hex_array<const N: usize>(s: &str) -> [u8; N] {
-        hex::decode(s).unwrap().try_into().unwrap()
+    fn fn_dsa_verify(
+        algorithm: KeyAlgorithm,
+        public: &[u8],
+        signature: &[u8],
+        hash_id: &fn_dsa::HashIdentifier,
+        message: &[u8],
+    ) -> bool {
+        use fn_dsa::{VerifyingKey as _, VerifyingKey512, VerifyingKey1024};
+        match algorithm {
+            KeyAlgorithm::FnDsa512Exp => VerifyingKey512::decode(public).unwrap().verify(
+                signature,
+                &DOMAIN_NONE,
+                hash_id,
+                message,
+            ),
+            KeyAlgorithm::FnDsa1024Exp => VerifyingKey1024::decode(public).unwrap().verify(
+                signature,
+                &DOMAIN_NONE,
+                hash_id,
+                message,
+            ),
+            _ => unreachable!(),
+        }
     }
 
     #[test]
-    fn rfc8554_appendix_f_case_2_top_tree() {
-        let key = LmsKey::from_seed(
-            KeyAlgorithm::LmsSha256M32H10W4,
-            hex_array("d08fabd4a2091ff0a8cb4ed834e74534"),
-            Zeroizing::new(hex_array(
-                "558b8966c48ae9cb898b423c83443aae014a72f1b1ab5cc85cf1d892903b5439",
-            )),
-        )
-        .unwrap();
-        assert_eq!(
-            hex::encode(&key.public_bytes[28..]),
-            "32a58885cd9ba0431235466bff9651c6c92124404d45fa53cf161c28f1ad5a8e"
-        );
-        let public = lms::VerifyingKey::<H10>::try_from(&key.public_bytes[4..]).unwrap();
-        let digest = [42; 32];
-        let (dir, path) = temp_state(key.state_header());
-        let signer = LmsKey::from_private(key.algorithm(), &key.private, Some(&path)).unwrap();
-        for _ in 0..3 {
-            signer.sign_digest(&digest).unwrap();
+    fn fn_dsa_keys_encrypt_unlock_and_sign_the_digest_as_a_sha256_prehash() {
+        use pkcs8::{DecodePublicKey as _, der::Decode as _, spki::SubjectPublicKeyInfoRef};
+
+        for (algorithm, oid, public_len, signature_len) in [
+            (KeyAlgorithm::FnDsa512Exp, "1.3.9999.206.512", 897, 666),
+            (KeyAlgorithm::FnDsa1024Exp, "1.3.9999.206.1024", 1793, 1280),
+        ] {
+            let generated = UnlockedKeyMaterial::generate(algorithm).unwrap();
+            assert_eq!(generated.algorithm(), algorithm);
+            let pem = generated
+                .encrypted_private_key_pem("test-passphrase")
+                .unwrap();
+            enforce_key_encryption_policy(&pem).unwrap();
+
+            let key = KeyMaterial::from_pem_with_algorithm_for_tests("fn-dsa", algorithm, &pem);
+            assert!(matches!(key.sign_digest(&[0; 32]), Err(SignError::Locked)));
+            assert!(matches!(
+                key.unlock("wrong"),
+                Err(UnlockError::InvalidPassphrase)
+            ));
+            assert_eq!(
+                key.unlock("test-passphrase").unwrap(),
+                UnlockOutcome::Unlocked
+            );
+
+            let public_pem = key.public_key_pem().unwrap();
+            assert_eq!(public_pem, generated.public_key_pem().unwrap());
+            assert!(public_pem.starts_with("-----BEGIN PUBLIC KEY-----\n"));
+            let (_, document) = Document::from_pem(&public_pem).unwrap();
+            let spki = SubjectPublicKeyInfoRef::from_der(document.as_bytes()).unwrap();
+            assert_eq!(spki.algorithm.oid.to_string(), oid);
+            assert!(spki.algorithm.parameters.is_none());
+            let public = spki.subject_public_key.as_bytes().unwrap();
+            assert_eq!(public.len(), public_len);
+            // Not mistaken for any classical key type.
+            assert!(RsaPublicKey::from_public_key_pem(&public_pem).is_err());
+
+            let digest = [0x5a; 32];
+            for _ in 0..2 {
+                let signature = key.sign_digest(&digest).unwrap();
+                assert_eq!(signature.len(), signature_len);
+                assert!(fn_dsa_verify(
+                    algorithm,
+                    public,
+                    &signature,
+                    &HASH_ID_SHA256,
+                    &digest
+                ));
+                assert!(!fn_dsa_verify(
+                    algorithm,
+                    public,
+                    &signature,
+                    &HASH_ID_SHA256,
+                    &[0xa5; 32]
+                ));
+                // The digest is a SHA-256 prehash, not a raw message.
+                assert!(!fn_dsa_verify(
+                    algorithm,
+                    public,
+                    &signature,
+                    &fn_dsa::HASH_ID_RAW,
+                    &digest
+                ));
+            }
         }
-        let sig = signer.sign_digest(&digest).unwrap();
-        drop(signer);
-        fs::remove_dir_all(dir).unwrap();
-        assert_eq!(sig.len(), 2512);
-        assert_eq!(&sig[..4], &[0; 4]);
-        assert_eq!(&sig[4..8], &3u32.to_be_bytes());
-        public.verify_bytes(&digest, &sig[4..]).unwrap();
-        let hss = lms_signature::hss::VerifyingKey::try_from(key.public_bytes.as_slice()).unwrap();
-        hss.verify_bytes(&digest, &sig).unwrap();
     }
 
     #[test]
-    fn interleaved_signers_and_restart_use_distinct_leaves() {
-        let algorithm = KeyAlgorithm::LmsSha256M32H5W4;
-        let key = LmsKey::from_seed(algorithm, [7; 16], Zeroizing::new([9; 32])).unwrap();
-        let public = lms::VerifyingKey::<H5>::try_from(&key.public_bytes[4..]).unwrap();
-        let (dir, path) = temp_state(key.state_header());
-        let a = LmsKey::from_private(algorithm, &key.private, Some(&path)).unwrap();
-        let b = LmsKey::from_private(algorithm, &key.private, Some(&path)).unwrap();
-        for (q, signer) in [(0u32, &a), (1, &b), (2, &a), (3, &b)] {
-            let digest = [q as u8; 32];
-            let sig = signer.sign_digest(&digest).unwrap();
-            assert_eq!(sig.len(), 2352);
-            assert_eq!(&sig[..4], &[0; 4]);
-            assert_eq!(&sig[4..8], &q.to_be_bytes());
-            public.verify_bytes(&digest, &sig[4..]).unwrap();
-            assert!(public.verify_bytes(&[99; 32], &sig[4..]).is_err());
+    fn configured_fn_dsa_degree_and_type_must_match_private_key() {
+        let fn_dsa_512 = UnlockedKeyMaterial::generate(KeyAlgorithm::FnDsa512Exp)
+            .unwrap()
+            .encrypted_private_key_pem("test-passphrase")
+            .unwrap();
+        for (algorithm, pem) in [
+            (KeyAlgorithm::FnDsa1024Exp, fn_dsa_512.as_str()),
+            (KeyAlgorithm::P256, fn_dsa_512.as_str()),
+            (KeyAlgorithm::RsaPss2048, fn_dsa_512.as_str()),
+            (
+                KeyAlgorithm::FnDsa512Exp,
+                include_str!("../tests/fixtures/test-p256-scrypt.pem"),
+            ),
+        ] {
+            let key = KeyMaterial::from_pem_with_algorithm_for_tests("mismatch", algorithm, pem);
+            assert!(
+                matches!(
+                    key.unlock("test-passphrase"),
+                    Err(UnlockError::InvalidPassphrase)
+                ),
+                "{algorithm:?}"
+            );
+            assert!(!key.is_unlocked());
         }
-        drop(a);
-        drop(b);
-        let reopened = LmsKey::from_private(algorithm, &key.private, Some(&path)).unwrap();
-        for q in 4u32..32 {
-            let digest = [q as u8; 32];
-            let sig = reopened.sign_digest(&digest).unwrap();
-            assert_eq!(&sig[4..8], &q.to_be_bytes());
-            public.verify_bytes(&digest, &sig[4..]).unwrap();
-        }
-        assert!(reopened.sign_digest(&[0; 32]).is_err());
-        drop(reopened);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn lms_commit_failure_withholds_signature() {
-        let algorithm = KeyAlgorithm::LmsSha256M32H5W4;
-        let key = LmsKey::from_seed(algorithm, [7; 16], Zeroizing::new([9; 32])).unwrap();
-        let (dir, path) = temp_state(key.state_header());
-        let mut journal =
-            Journal::open(&path, key.state_header(), &key.private, key.capacity()).unwrap();
-        let result = journal.transaction(|count, checkpoint, _| {
-            key.restore(count, checkpoint)?.sign(&[42; 32], &mut |_| {
-                anyhow::bail!("simulated commit failure")
-            })
+    fn fn_dsa_pkcs8_rejects_wrong_lengths_and_mismatched_public_keys() {
+        let key = FnDsaKey::generate(KeyAlgorithm::FnDsa512Exp).unwrap();
+        let pem = key.private_pem().unwrap();
+        let reloaded = FnDsaKey::from_pkcs8_pem(KeyAlgorithm::FnDsa512Exp, &pem).unwrap();
+        assert_eq!(reloaded.public, key.public);
+        assert!(FnDsaKey::from_pkcs8_pem(KeyAlgorithm::FnDsa1024Exp, &pem).is_err());
+
+        let algorithm = fn_dsa_algorithm_id(KeyAlgorithm::FnDsa512Exp);
+        let truncated = PrivateKeyInfo::new(algorithm, &key.private[1..]);
+        let der = SecretDocument::try_from(truncated).unwrap();
+        assert!(FnDsaKey::from_pkcs8_der(KeyAlgorithm::FnDsa512Exp, der.as_bytes()).is_err());
+
+        let other = FnDsaKey::generate(KeyAlgorithm::FnDsa512Exp).unwrap();
+        let mut mismatched = PrivateKeyInfo::new(algorithm, &key.private);
+        mismatched.public_key = Some(&other.public);
+        let der = SecretDocument::try_from(mismatched).unwrap();
+        assert!(FnDsaKey::from_pkcs8_der(KeyAlgorithm::FnDsa512Exp, der.as_bytes()).is_err());
+
+        let mut matching = PrivateKeyInfo::new(algorithm, &key.private);
+        matching.public_key = Some(&key.public);
+        let der = SecretDocument::try_from(matching).unwrap();
+        FnDsaKey::from_pkcs8_der(KeyAlgorithm::FnDsa512Exp, der.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn fn_dsa_signing_is_safe_to_share_between_threads() {
+        let key = FnDsaKey::generate(KeyAlgorithm::FnDsa512Exp).unwrap();
+        std::thread::scope(|scope| {
+            for thread in 0u8..4 {
+                let key = &key;
+                scope.spawn(move || {
+                    for round in 0u8..4 {
+                        let digest = [thread ^ round; 32];
+                        let signature = key.sign_digest(&digest).unwrap();
+                        assert!(fn_dsa_verify(
+                            key.algorithm(),
+                            &key.public,
+                            &signature,
+                            &HASH_ID_SHA256,
+                            &digest
+                        ));
+                    }
+                });
+            }
         });
-        assert!(result.is_err());
-        assert!(journal.transaction(|_, _, _| Ok(())).is_err());
-        drop(journal);
-        assert_eq!(fs::metadata(&path).unwrap().len(), state::HEADER_LEN as u64);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     fn test_key(id: &str, state: KeyState) -> KeyMaterial {
@@ -1126,7 +1155,6 @@ mod tests {
             encrypted_pem: Zeroizing::new(
                 include_str!("../tests/fixtures/test-p256-scrypt.pem").to_owned(),
             ),
-            lms_state_path: None,
             unlocked: RwLock::new(None),
         }
     }
@@ -1422,7 +1450,6 @@ mod tests {
             id: "k".into(),
             algorithm: KeyAlgorithm::P256,
             pem_path: path.to_path_buf(),
-            lms_state_path: None,
             state: KeyState::Active,
             passphrase_credential: None,
         };

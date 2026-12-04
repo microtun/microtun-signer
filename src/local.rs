@@ -37,7 +37,7 @@ use zeroize::Zeroizing;
 use crate::{
     client::{PublicKeyArgs, SignArgs},
     config::KeyAlgorithm,
-    key::{UnlockedKeyMaterial, read_protected_file},
+    key::{FnDsaKey, UnlockedKeyMaterial, read_protected_file},
     valid_key_id,
 };
 
@@ -287,9 +287,6 @@ impl LocalStore {
 
     fn init(&self, key_id: &str, algorithm: KeyAlgorithm) -> Result<Outcome> {
         validate_local_key_id(key_id)?;
-        if algorithm.is_lms() {
-            bail!("LMS is stateful; use generate and the signer service, not local init");
-        }
         self.prepare_dir()?;
         if self.load_existing(key_id)?.is_none() {
             let key = UnlockedKeyMaterial::generate(algorithm)?;
@@ -470,8 +467,13 @@ fn parse_stored(pem: &str) -> Result<UnlockedKeyMaterial> {
     if let Ok(key) = Secp256k1SigningKey::from_pkcs8_pem(pem) {
         return Ok(UnlockedKeyMaterial::Secp256k1(key));
     }
+    for algorithm in [KeyAlgorithm::FnDsa512Exp, KeyAlgorithm::FnDsa1024Exp] {
+        if let Ok(key) = FnDsaKey::from_pkcs8_pem(algorithm, pem) {
+            return Ok(UnlockedKeyMaterial::FnDsa(key));
+        }
+    }
     let key = RsaPrivateKey::from_pkcs8_pem(pem).map_err(|_| {
-        anyhow!("expected an unencrypted PKCS#8 P-256, secp256k1 or RSA private key")
+        anyhow!("expected an unencrypted PKCS#8 P-256, secp256k1, RSA or FN-DSA private key")
     })?;
     UnlockedKeyMaterial::from_rsa_private_key(key)
 }
@@ -491,8 +493,10 @@ fn parse_import(algorithm: KeyAlgorithm, pem: &str) -> Result<UnlockedKeyMateria
         )
     };
     let key = match algorithm {
-        KeyAlgorithm::LmsSha256M32H5W4 | KeyAlgorithm::LmsSha256M32H10W4 => {
-            bail!("LMS private keys cannot be imported into the local store")
+        KeyAlgorithm::FnDsa512Exp | KeyAlgorithm::FnDsa1024Exp => {
+            FnDsaKey::from_pkcs8_pem(algorithm, pem)
+                .map(UnlockedKeyMaterial::FnDsa)
+                .map_err(|_| invalid_pem())?
         }
         KeyAlgorithm::P256 => P256SigningKey::from_pkcs8_pem(pem)
             .ok()
@@ -532,7 +536,7 @@ fn parse_import(algorithm: KeyAlgorithm, pem: &str) -> Result<UnlockedKeyMateria
 
 fn private_pem(key: &UnlockedKeyMaterial) -> Result<Zeroizing<String>> {
     match key {
-        UnlockedKeyMaterial::Lms(_) => bail!("LMS private keys cannot be stored locally"),
+        UnlockedKeyMaterial::FnDsa(key) => key.private_pem(),
         UnlockedKeyMaterial::P256(signing_key) => signing_key.to_pkcs8_pem(LineEnding::LF),
         UnlockedKeyMaterial::Secp256k1(signing_key) => signing_key.to_pkcs8_pem(LineEnding::LF),
         UnlockedKeyMaterial::RsaPss2048(signing_key)
@@ -788,6 +792,45 @@ mod tests {
         );
         assert!(store.init(id, KeyAlgorithm::RsaPss3072).is_err());
         assert!(store.init(id, KeyAlgorithm::RsaPss4096).is_err());
+    }
+
+    #[test]
+    fn init_and_import_fn_dsa_keys() {
+        use pkcs8::der::{Decode as _, Document};
+
+        let store = TempStore::new("fn-dsa");
+        for (algorithm, other, signature_len) in [
+            (KeyAlgorithm::FnDsa512Exp, KeyAlgorithm::FnDsa1024Exp, 666),
+            (KeyAlgorithm::FnDsa1024Exp, KeyAlgorithm::FnDsa512Exp, 1280),
+        ] {
+            let id = algorithm.as_str();
+            assert_eq!(store.init(id, algorithm).unwrap(), Outcome::Created);
+            assert_eq!(store.init(id, algorithm).unwrap(), Outcome::AlreadyPresent);
+            assert!(store.init(id, other).is_err());
+            let key = store.load(id).unwrap();
+            assert_eq!(key.algorithm(), algorithm);
+            assert_eq!(key.sign_digest(&DIGEST).unwrap().len(), signature_len);
+            let public = public_pem(&key).unwrap();
+            let (_, document) = Document::from_pem(&public).unwrap();
+            pkcs8::spki::SubjectPublicKeyInfoRef::from_der(document.as_bytes()).unwrap();
+
+            // The stored PKCS#8 file round-trips through import, which
+            // re-checks the degree and is idempotent for the same key.
+            let pem = private_pem(&key).unwrap();
+            assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
+            assert!(parse_import(other, &pem).is_err());
+            assert!(parse_import(KeyAlgorithm::P256, &pem).is_err());
+            assert_eq!(
+                store.import(id, algorithm, &pem).unwrap(),
+                Outcome::AlreadyPresent
+            );
+            let imported = format!("imported-{id}");
+            assert_eq!(
+                store.import(&imported, algorithm, &pem).unwrap(),
+                Outcome::Created
+            );
+            assert_eq!(public_pem(&store.load(&imported).unwrap()).unwrap(), public);
+        }
     }
 
     #[test]

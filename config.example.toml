@@ -53,12 +53,9 @@ Keys = ["microtun-firmware-prod"]
 [[Key]]
 ID = "microtun-firmware-prod"
 # Required. Supported values: "p256" (alias "secp256r1"), "secp256k1",
-# "rsa-pss-2048", "rsa-pss-3072", and "rsa-pss-4096".
-# LMS: "lms-sha256-m32-h5-w4" (32 signatures), "lms-sha256-m32-h10-w4" 
-# (1024 signatures, alias "lms"). LMS requires a distinct absolute 
-# LMSStatePath pointing to its generated encrypted checkpoint journal, 
-# owned by the service user, mode 0600. NEVER reset or restore it.
-# Example: LMSStatePath = "/var/lib/microtun-signer/firmware-lms.pem.state"
+# "rsa-pss-2048", "rsa-pss-3072", "rsa-pss-4096", and the experimental
+# post-quantum "fn-dsa-512-exp" and "fn-dsa-1024-exp" (pre-standard FN-DSA;
+# keys and signatures may not interoperate with the final FIPS 206).
 # RSA algorithms must match the exact modulus size of the private key.
 Algorithm = "p256"
 PEMPath = "/etc/microtun-signer/firmware-signing-key.encrypted.pem"

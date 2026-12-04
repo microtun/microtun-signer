@@ -8,7 +8,6 @@ mod key;
 mod local;
 mod oauth;
 mod session_cache;
-mod state;
 #[cfg(test)]
 mod test_github;
 

@@ -1,7 +1,7 @@
 # microtun-signer
 
 A small Rust service and CLI for signing firmware digests with ECDSA, RSA-PSS,
-and stateful post-quantum LMS.
+and experimental post-quantum FN-DSA.
 
 <p align="center">
   <img src="assets/microtun-signer-mascot.png" alt="microtun-signer mascot: a superhero microchip signing firmware" width="420">
@@ -18,19 +18,19 @@ and stateful post-quantum LMS.
 Use the algorithm identifier for the `Algorithm` field in `[[Key]]` and
 the `--algorithm` CLI option.
 
-| Algorithm | Scheme | Signature size | Signing capacity |
-| --- | --- | ---: | ---: |
-| `p256` (alias `secp256r1`) | ECDSA P-256 (prime256v1) | 64 bytes | — |
-| `secp256k1` | ECDSA (RPi Pico 2) | 64 bytes | — |
-| `rsa-pss-2048` | RSA-PSS-2048 | 256 bytes | — |
-| `rsa-pss-3072` | RSA-PSS-3072 (Espressif ESP32 SBV2) | 384 bytes | — |
-| `rsa-pss-4096` | RSA-PSS-4096 | 512 bytes | — |
-| `lms-sha256-m32-h5-w4` | LMS | 2352 bytes | 32 |
-| `lms-sha256-m32-h10-w4` (alias `lms`) | LMS | 2512 bytes | 1024 |
+| Algorithm | Scheme | Signature size |
+| --- | --- | ---: |
+| `p256` (alias `secp256r1`) | ECDSA P-256 (prime256v1) | 64 bytes |
+| `secp256k1` | ECDSA (RPi Pico 2) | 64 bytes |
+| `rsa-pss-2048` | RSA-PSS-2048 | 256 bytes |
+| `rsa-pss-3072` | RSA-PSS-3072 (Espressif ESP32 SBV2) | 384 bytes |
+| `rsa-pss-4096` | RSA-PSS-4096 | 512 bytes |
+| `fn-dsa-512-exp` | FN-DSA-512 (experimental) | 666 bytes |
+| `fn-dsa-1024-exp` | FN-DSA-1024 (experimental) | 1280 bytes |
 
-All algorithms use the same service API and CLI. ECDSA and RSA-PSS are
-stateless and also available for local development. LMS requires persistent signing state; see
-[LMS keys](#lms-keys) before using it.
+All algorithms are stateless and use the same service API, CLI, and local
+development store. The `-exp` algorithms track an unpublished FN-DSA draft;
+see [FN-DSA keys](#fn-dsa-keys) before using them.
 
 ## Build
 
@@ -57,7 +57,7 @@ or running service. Choose an algorithm from the table above:
 ```bash
 microtun-signer generate -a p256 -o firmware-signing-key.encrypted.pem
 microtun-signer generate -a rsa-pss-3072 -o esp32.encrypted.pem
-microtun-signer generate -a lms -o firmware-lms.pem
+microtun-signer generate -a fn-dsa-512-exp -o firmware-fn-dsa.encrypted.pem
 ```
 
 The command prompts twice for a nonempty passphrase with hidden terminal
@@ -68,7 +68,7 @@ The output is an `ENCRYPTED PRIVATE KEY` PKCS#8 PEM using PBES2/AES-256-CBC
 and scrypt (`N=16384`, `r=8`, `p=8`), with a fresh random salt and IV. No
 unencrypted private key is written to disk. The destination must not exist
 (including symlinks); its parent directory must exist and support hard links.
-Files are created with mode `0600`. LMS also creates a `.state` journal.
+Files are created with mode `0600`.
 
 The long options are `--algorithm` and `--output` (`--out` is also accepted).
 For unencrypted development keys, use [`local init`](#local-development-keys)
@@ -93,32 +93,20 @@ Configure the identities and policies allowed to sign with the key in
 starting point. The key starts locked and must be unlocked by an operator
 after each service restart.
 
-### LMS keys
+### FN-DSA keys
 
-LMS ([RFC 8554](https://www.rfc-editor.org/rfc/rfc8554)) is stateful and has a
-finite signing capacity. In addition to the encrypted PEM, `generate` creates
-a `<output>.state` journal. Move (do not copy) it to a persistent local
-filesystem accessible exclusively to the service user, owned by that user
-with mode `0600`. Configure its distinct absolute path in the `[[Key]]` block:
+FN-DSA (the future FIPS 206, derived from Falcon) is a stateless,
+lattice-based post-quantum signature scheme. Keys are generated, encrypted,
+configured, unlocked, and used exactly like ECDSA and RSA-PSS keys.
 
-```toml
-LMSStatePath = "/var/lib/microtun-signer/firmware-lms.pem.state"
-```
+**The `-exp` algorithms are experimental.** FIPS 206 has not been published.
+The [rust-fn-dsa](https://github.com/pornin/rust-fn-dsa) crate implements a
+best guess at the draft, and its author warns that keys and signatures may
+stop being accepted by later versions. A future standard version will use new
+algorithm names; `-exp` keys will not be migrated. Do not use them as
+long-lived production trust anchors.
 
-**Never clone, reset, truncate, replace, or restore LMS state**, including
-through VM/disk snapshots. Use one authoritative journal per key in a single
-deployment. State is committed durably before a signature is returned, but
-rollback across restarts cannot always be detected. Failed operations may consume leaves.
-If state is lost, uncertain, or exhausted, retire the key and replace the
-verifier trust anchor.
-
-The software LMS implementation has not been independently audited and does
-not meet NIST SP 800-208's non-exporting hardware-module requirements.
-Production trust roots warrant independent review and, where SP 800-208
-compliance is required, a suitable hardware-backed implementation.
-
-See [LMS signing](docs/lms.md) for a complete configuration example,
-state-management requirements, implementation, and verification details.
+See [FN-DSA signing](docs/fn-dsa.md) for encodings and verification details.
 
 ## Run the service
 
@@ -307,9 +295,10 @@ method.
   not ASN.1 DER.
 - **RSA-PSS:** signs the supplied SHA-256 prehash using MGF1-SHA-256 and a
   32-byte salt. The signature size matches the RSA modulus size.
-- **LMS:** signs the supplied 32 digest bytes as its message, including LMS's
-  own internal hashing. Signatures use single-level HSS framing, not raw LMS.
-  See [LMS verification and wire format](docs/lms.md#verification-and-wire-format).
+- **FN-DSA:** signs the supplied digest as a SHA-256 prehash (HashFN-DSA with
+  the SHA-256 identifier) and an empty context string. Signatures use the
+  fixed-size encoding (666 or 1280 bytes). See
+  [FN-DSA verification](docs/fn-dsa.md#verification).
 
 ## Get a public key
 
@@ -342,8 +331,7 @@ only has to change the URL.
   --url local: --key-id my-project-p256 --digest "$DIGEST_BASE64"
 ```
 
-`local init` supports all ECDSA and RSA-PSS algorithms in the table above,
-but not LMS. It does nothing if the key already exists with the requested
+`local init` supports every algorithm in the table above. It does nothing if the key already exists with the requested
 algorithm, and fails if the algorithm (including RSA size) differs, so it is
 safe to run from setup scripts and CI.
 

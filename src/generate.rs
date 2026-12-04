@@ -26,9 +26,6 @@ pub struct GenerateArgs {
 
 pub fn run(args: GenerateArgs) -> Result<()> {
     check_destination(&args.output)?;
-    if args.algorithm.is_lms() {
-        check_destination(&crate::state::generated_state_path(&args.output))?;
-    }
     let passphrase = ask_password("New signing-key passphrase:")?;
     if passphrase.is_empty() {
         bail!("empty passphrase refused");
@@ -44,13 +41,6 @@ pub fn run(args: GenerateArgs) -> Result<()> {
         args.algorithm.as_str(),
         args.output.display()
     );
-    if args.algorithm.is_lms() {
-        println!(
-            "created LMS state journal in {}",
-            crate::state::generated_state_path(&args.output).display()
-        );
-        eprintln!("Keep exactly one authoritative state journal. Never restore or clone it.");
-    }
     Ok(())
 }
 
@@ -83,19 +73,8 @@ fn generate_to_file(algorithm: KeyAlgorithm, path: &Path, passphrase: &str) -> R
     if passphrase.is_empty() {
         bail!("empty passphrase refused");
     }
-    if algorithm.is_lms() {
-        check_destination(&crate::state::generated_state_path(path))?;
-    }
     let key = UnlockedKeyMaterial::generate(algorithm)?;
     let pem = key.encrypted_private_key_pem(passphrase)?;
-    // Publish the journal first. A crash may leave an orphan journal, never
-    // a published private key with an uninitialized journal. No auto-repair.
-    if let UnlockedKeyMaterial::Lms(lms) = &key {
-        publish_pem(
-            &crate::state::generated_state_path(path),
-            &lms.state_header(),
-        )?;
-    }
     publish_pem(path, pem.as_bytes())
 }
 
@@ -274,7 +253,6 @@ mod tests {
             id: "generated".into(),
             algorithm,
             pem_path: path,
-            lms_state_path: None,
             state: KeyState::Active,
             passphrase_credential: None,
         })
@@ -291,60 +269,6 @@ mod tests {
                 .starts_with("-----BEGIN PUBLIC KEY-----")
         );
         assert_eq!(key.sign_digest(&[42; 32]).unwrap().len(), signature_len);
-    }
-
-    #[test]
-    fn generates_lms_and_resumes_after_restart() {
-        let dir = TempDir::new();
-        let path = dir.0.join("lms.pem");
-        let state = crate::state::generated_state_path(&path);
-        let algorithm = KeyAlgorithm::LmsSha256M32H5W4;
-        generate_to_file(algorithm, &path, "test-passphrase").unwrap();
-        assert_eq!(
-            fs::metadata(&state).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        let mut config = KeyConfig {
-            id: "generated-lms".into(),
-            algorithm,
-            pem_path: path.clone(),
-            lms_state_path: Some(state.clone()),
-            state: KeyState::Active,
-            passphrase_credential: None,
-        };
-        let first = KeyMaterial::load(&config).unwrap();
-        assert!(first.unlock("wrong-passphrase").is_err());
-        first.unlock("test-passphrase").unwrap();
-        let public = first.public_key_pem().unwrap();
-        let sig = first.sign_digest(&[42; 32]).unwrap();
-        assert_eq!(sig.len(), 2352);
-        assert_eq!(&sig[..8], &[0; 8]);
-        drop(first);
-        let second = KeyMaterial::load(&config).unwrap();
-        second.unlock("test-passphrase").unwrap();
-        assert_eq!(second.public_key_pem().unwrap(), public);
-        assert_eq!(
-            &second.sign_digest(&[43; 32]).unwrap()[4..8],
-            &1u32.to_be_bytes()
-        );
-        drop(second);
-        config.algorithm = KeyAlgorithm::LmsSha256M32H10W4;
-        assert!(
-            KeyMaterial::load(&config)
-                .unwrap()
-                .unlock("test-passphrase")
-                .is_err()
-        );
-        config.algorithm = algorithm;
-        fs::remove_file(state).unwrap();
-        assert!(
-            KeyMaterial::load(&config)
-                .unwrap()
-                .unlock("test-passphrase")
-                .is_err()
-        );
-        // Never allow generate to silently recreate a lost journal.
-        assert!(generate_to_file(algorithm, &path, "test-passphrase").is_err());
     }
 
     #[test]
@@ -370,5 +294,15 @@ mod tests {
     #[test]
     fn generates_rsa_pss_4096() {
         round_trip(KeyAlgorithm::RsaPss4096, 512);
+    }
+
+    #[test]
+    fn generates_fn_dsa_512_exp() {
+        round_trip(KeyAlgorithm::FnDsa512Exp, 666);
+    }
+
+    #[test]
+    fn generates_fn_dsa_1024_exp() {
+        round_trip(KeyAlgorithm::FnDsa1024Exp, 1280);
     }
 }

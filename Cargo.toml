@@ -18,21 +18,21 @@ axum = "0.8"
 base64 = "0.22"
 clap = { version = "4.6", features = ["derive", "env"] }
 dirs = "7.0"
-getrandom = { version = "0.4", features = ["sys_rng"] }
+# Experimental: implements a pre-standard FN-DSA draft. 0.x minor releases
+# may change keys and signatures, so upgrade deliberately.
+fn-dsa = "0.4"
+getrandom = "0.4"
 hex = "0.4"
-hybrid-array = "0.4"
 jsonwebtoken = "9.3.1"
 k256 = { version = "0.13.4", default-features = false, features = ["ecdsa", "pem", "std"] }
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "pem", "std"] }
 libc = "0.2"
-lms-signature = { git = "https://github.com/microtun/lms-signature.git", branch = "main" }
 oauth2 = { version = "5.0.0", default-features = false, features = ["reqwest"] }
 rand = "0.8.8"
 rsa = { version = "0.9.10", features = ["pkcs5", "sha2"] }
 pkcs8 = { version = "0.10.2", features = ["encryption", "pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rpassword = "7.5.5"
-ring = "0.17.14"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
