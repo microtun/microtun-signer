@@ -20,13 +20,13 @@ the `--algorithm` CLI option.
 
 | Algorithm | Scheme | Signature size |
 | --- | --- | ---: |
-| `p256` (alias `secp256r1`) | ECDSA P-256 (prime256v1) | 64 bytes |
-| `secp256k1` | ECDSA (RPi Pico 2) | 64 bytes |
-| `rsa-pss-2048` | RSA-PSS-2048 | 256 bytes |
-| `rsa-pss-3072` | RSA-PSS-3072 (Espressif ESP32 SBV2) | 384 bytes |
-| `rsa-pss-4096` | RSA-PSS-4096 | 512 bytes |
-| `fn-dsa-512-exp` | FN-DSA-512 (experimental) | 666 bytes |
-| `fn-dsa-1024-exp` | FN-DSA-1024 (experimental) | 1280 bytes |
+| `p256` (alias `secp256r1`) | [ECDSA P-256 (prime256v1)](docs/ecdsa.md) | 64 bytes |
+| `secp256k1` | [ECDSA (RPi Pico 2)](docs/ecdsa.md) | 64 bytes |
+| `rsa-pss-2048` | [RSA-PSS-2048](docs/rsa-pss.md) | 256 bytes |
+| `rsa-pss-3072` | [RSA-PSS-3072 (Espressif ESP32 SBV2)](docs/rsa-pss.md) | 384 bytes |
+| `rsa-pss-4096` | [RSA-PSS-4096](docs/rsa-pss.md) | 512 bytes |
+| `fn-dsa-512-exp` | [FN-DSA-512 (experimental)](docs/fn-dsa.md) | 666 bytes |
+| `fn-dsa-1024-exp` | [FN-DSA-1024 (experimental)](docs/fn-dsa.md) | 1280 bytes |
 
 All algorithms are stateless and use the same service API, CLI, and local
 development store. The `-exp` algorithms track an unpublished FN-DSA draft;
@@ -92,21 +92,6 @@ Configure the identities and policies allowed to sign with the key in
 `config.toml`, using [`config.example.toml`](config.example.toml) as a
 starting point. The key starts locked and must be unlocked by an operator
 after each service restart.
-
-### FN-DSA keys
-
-FN-DSA (the future FIPS 206, derived from Falcon) is a stateless,
-lattice-based post-quantum signature scheme. Keys are generated, encrypted,
-configured, unlocked, and used exactly like ECDSA and RSA-PSS keys.
-
-**The `-exp` algorithms are experimental.** FIPS 206 has not been published.
-The [rust-fn-dsa](https://github.com/pornin/rust-fn-dsa) crate implements a
-best guess at the draft, and its author warns that keys and signatures may
-stop being accepted by later versions. A future standard version will use new
-algorithm names; `-exp` keys will not be migrated. Do not use them as
-long-lived production trust anchors.
-
-See [FN-DSA signing](docs/fn-dsa.md) for encodings and verification details.
 
 ## Run the service
 
@@ -292,9 +277,10 @@ method.
 
 - **ECDSA:** signs the supplied digest as a prehash (not hashed again).
   Signatures use fixed-width `r || s` (two 32-byte big-endian integers),
-  not ASN.1 DER.
+  not ASN.1 DER. See [ECDSA verification](docs/ecdsa.md#verification).
 - **RSA-PSS:** signs the supplied SHA-256 prehash using MGF1-SHA-256 and a
-  32-byte salt. The signature size matches the RSA modulus size.
+  32-byte salt. The signature size matches the RSA modulus size. See
+  [RSA-PSS verification](docs/rsa-pss.md#verification).
 - **FN-DSA:** signs the supplied digest as a SHA-256 prehash (HashFN-DSA with
   the SHA-256 identifier) and an empty context string. Signatures use the
   fixed-size encoding (666 or 1280 bytes). See
@@ -377,11 +363,14 @@ microtun-signer local import \
   --key-id my-project-k1 --algorithm secp256k1 --pem old-dev-key.pem
 ```
 
-The file must be an unencrypted ECDSA or RSA private key in PEM format:
-PKCS#8, or OpenSSL's traditional `EC PRIVATE KEY` / `RSA PRIVATE KEY`. It is copied into the store
-as PKCS#8 and the original is left in place. RSA imports must match the exact
-modulus size specified by `--algorithm`. Importing the same key again is a
-no-op; importing a different key under an existing ID is refused.
+The file must be an unencrypted private key in PEM format: PKCS#8 for all
+supported algorithms, or OpenSSL's traditional `EC PRIVATE KEY` (ECDSA) /
+`RSA PRIVATE KEY` (RSA). Experimental FN-DSA imports require the
+[signer-specific PKCS#8 encoding](docs/fn-dsa.md#key-encodings). The key is
+copied into the store as PKCS#8 and the original is left in place. Imports
+must match the requested algorithm, including the RSA modulus size or
+FN-DSA degree. Importing the same key again is a no-op; importing a different
+key under an existing ID is refused.
 
 ## API
 

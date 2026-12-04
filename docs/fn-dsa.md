@@ -23,20 +23,13 @@ anchors. The crate has not been independently audited.
 
 ## Provisioning
 
-```bash
-microtun-signer generate -a fn-dsa-512-exp -o firmware-fn-dsa.encrypted.pem
-```
+Follow [Provision signing keys](../README.md#provision-signing-keys),
+using the identifier for the selected degree. FN-DSA keys can join keyrings.
 
-```toml
-[[Key]]
-ID = "firmware-fn-dsa"
-Algorithm = "fn-dsa-512-exp"
-PEMPath = "/etc/microtun-signer/firmware-fn-dsa.encrypted.pem"
-State = "active"
-```
-
-Install, unlock, authorize, and sign exactly as for other keys. FN-DSA keys
-can join keyrings and are supported by `local init` and `local import`.
+For [local development](../README.md#local-development-keys), keys can be
+generated or imported. Imports require an unencrypted PKCS#8 `PRIVATE KEY`
+PEM using the signer-specific encoding below and the matching experimental
+algorithm OID.
 
 ## Key encodings
 
@@ -67,14 +60,18 @@ SHA-256 hash identifier (`2.16.840.1.101.3.4.2.1`) and an **empty context
 string**. Verify against the same digest, the SHA-256 identifier, and an
 empty context; verifying the digest as a raw message fails.
 
-With the same crate:
+The CLI returns base64 signatures; decode them before verification.
+Extract the BIT STRING payload from the exported SubjectPublicKeyInfo
+(not the whole DER or PEM).
 
-```rust
-use fn_dsa::{VerifyingKey, VerifyingKey512, DOMAIN_NONE, HASH_ID_SHA256};
+Follow [Sign firmware](../README.md#sign-firmware) and
+[Get a public key](../README.md#get-a-public-key) for the CLI workflow.
 
-let key = VerifyingKey512::decode(&public_key_bit_string).expect("valid key");
-let valid = key.verify(&signature, &DOMAIN_NONE, &HASH_ID_SHA256, &sha256_digest);
-```
+Use a compatible implementation, such as the repository's `fn-dsa` 0.4
+crate, with the verifying key for the selected degree. Generic OpenSSL
+verification does not support these provisional key identifiers.
+Check the expected OID and key and signature sizes, use a trusted public
+key, and recompute the SHA-256 digest from the actual firmware bytes.
 
 Signatures use the fixed-size encoding (666 or 1280 bytes) and are randomized,
-so signing the same digest twice yields different signatures.
+so signing the same digest twice can yield different signatures.
