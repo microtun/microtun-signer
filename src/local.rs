@@ -155,10 +155,15 @@ pub fn sign(url: &str, args: &SignArgs) -> Result<()> {
 
 /// `public-key --url local:...`
 pub fn public_key(url: &str, args: &PublicKeyArgs) -> Result<()> {
-    let store = LocalStore::resolve(None, Some(url))?;
-    let key = store.load(&args.key_id)?;
-    print!("{}", public_pem(&key)?);
+    print!("{}", fetch_public_key(url, &args.key_id)?);
     Ok(())
+}
+
+/// Derive the public key from the private key in the development store.
+pub(crate) fn fetch_public_key(url: &str, key_id: &str) -> Result<String> {
+    let store = LocalStore::resolve(None, Some(url))?;
+    let key = store.load(key_id)?;
+    public_pem(&key)
 }
 
 /// `local <subcommand>`

@@ -3,6 +3,7 @@ mod auth;
 mod authorization;
 mod client;
 mod config;
+mod fingerprint;
 mod generate;
 mod key;
 mod local;
@@ -84,6 +85,9 @@ enum Commands {
     /// Get the PEM-encoded public key for a signing key.
     PublicKey(client::PublicKeyArgs),
 
+    /// Print the SHA-256 fingerprint of a signing public key or certificate.
+    Fingerprint(fingerprint::FingerprintArgs),
+
     /// End the cached GitHub user session for a signer and forget it locally.
     Logout,
 
@@ -159,6 +163,7 @@ async fn main() -> Result<()> {
                 client::public_key(&url, args).await
             }
         }
+        Commands::Fingerprint(args) => fingerprint::run(url.as_deref(), args).await,
         Commands::Logout => {
             let url = url.context("--url is required unless MICROTUN_SIGNER_URL is set")?;
             if local::is_local_url(&url) {

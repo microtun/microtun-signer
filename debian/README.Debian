@@ -156,8 +156,8 @@ After configuring the TOML, signing key file, and OAuth systemd credential:
   systemctl status microtun-signer.service
 
 The package installs a single /usr/bin/microtun-signer executable. Use its
-`serve`, `unlock`, `sign`, `public-key`, and `logout` subcommands for service,
-management, signing, and public-key retrieval operations.
+`serve`, `unlock`, `sign`, `public-key`, `fingerprint`, and `logout` subcommands
+for service management, signing, public-key retrieval, and SPKI fingerprinting.
 
 FN-DSA keys
 ---------------------

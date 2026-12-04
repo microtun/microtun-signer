@@ -212,11 +212,21 @@ pub async fn sign(url: &str, args: SignArgs) -> Result<()> {
 }
 
 pub async fn public_key(url: &str, args: PublicKeyArgs) -> Result<()> {
-    validate_key_id(&args.key_id)?;
+    let pem = fetch_public_key(url, &args.key_id).await?;
+    print!("{pem}");
+    if !pem.ends_with('\n') {
+        println!();
+    }
+    Ok(())
+}
+
+/// Fetch a public key without writing to stdout, for reuse by fingerprinting.
+pub(crate) async fn fetch_public_key(url: &str, key_id: &str) -> Result<String> {
+    validate_key_id(key_id)?;
 
     let base_url = signer_base_url(url)?;
     let endpoint = base_url
-        .join(&format!("v1/public-key/{}", args.key_id))
+        .join(&format!("v1/public-key/{key_id}"))
         .context("failed to construct public-key API URL")?;
     let client = public_api_client()?;
     let response = client
@@ -238,11 +248,7 @@ pub async fn public_key(url: &str, args: PublicKeyArgs) -> Result<()> {
         bail!("public-key API returned an invalid PEM public key");
     }
 
-    print!("{pem}");
-    if !pem.ends_with('\n') {
-        println!();
-    }
-    Ok(())
+    Ok(pem)
 }
 
 fn validate_key_id(value: &str) -> Result<()> {

@@ -297,14 +297,56 @@ method.
 
 On success, the command writes the PEM-encoded SubjectPublicKeyInfo public key to stdout. The signing key must be unlocked before its public key is available.
 
+## Fingerprint a signing public key or certificate
+
+Use `fingerprint` to print the SHA-256 digest of the DER-encoded
+SubjectPublicKeyInfo (SPKI) as 64 lowercase hexadecimal characters followed
+by a newline. This identifies the signing public key, not the signer's TLS
+certificate or the complete X.509 certificate. PEM line endings do not affect
+its value.
+
+```bash
+# Fetch a signing public key from a remote signer (no login needed).
+microtun-signer fingerprint --url https://signer.example.com/ \
+  --key-id microtun-firmware-prod
+
+# Fingerprint a local public-key PEM or X.509 certificate containing that key.
+microtun-signer fingerprint --pem firmware.pub.pem
+microtun-signer fingerprint --pem firmware-cert.pem
+
+# Derive the public key from a local development store.
+microtun-signer fingerprint --url local: --key-id my-project-p256
+```
+
+Remote mode uses the existing public-key endpoint; the signing key must be
+unlocked. `MICROTUN_SIGNER_URL` and `MICROTUN_SIGNER_KEY_ID` work as defaults.
+`--pem` (`-p`) works entirely offline and ignores those environment defaults;
+it cannot be combined with an explicit `--key-id`. It accepts a single
+`PUBLIC KEY` or X.509 `CERTIFICATE` PEM, not a private key or certificate
+bundle. Certificates are parsed to extract the SPKI, not verified for trust
+or validity. A certificate and standalone key have the same fingerprint if
+their DER SPKI encodings are identical. All signer algorithms, including
+experimental FN-DSA, are supported in public-key mode.
+
+For an OpenSSL-supported public key, verify the result independently with:
+
+```bash
+openssl pkey -pubin -in firmware.pub.pem -outform DER | openssl dgst -sha256
+```
+
+For a certificate, first extract its public key with
+`openssl x509 -in firmware-cert.pem -pubkey -noout`.
+Compare the fingerprint against a trusted reference before relying on it;
+fetching a fingerprint alone does not establish trust in the signer.
+
 ## Local development keys
 
 For development builds and tests that have no reason to reach a signer
-service, `--url local:` makes `sign` and `public-key` work on this machine
-with an unencrypted key file. Nothing listens, nobody signs in, and nothing is
-unlocked; the command lines, the digest input, and the signature and
-public-key output are exactly those of a remote signer, so a build system
-only has to change the URL.
+service, `--url local:` makes `sign`, `public-key`, and `fingerprint` work on
+this machine with an unencrypted key file. Nothing listens, nobody signs in,
+and nothing is unlocked; the command lines, the digest input, and the
+signature, public-key, and fingerprint output are exactly those of a remote
+signer, so a build system only has to change the URL.
 
 ```bash
 # Once per machine and key:
