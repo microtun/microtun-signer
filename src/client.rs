@@ -862,6 +862,7 @@ mod tests {
                 ])),
                 auth.clone(),
                 Authorizer::new(Vec::new()),
+                Arc::new(crate::crypto_pool::CryptoPool::new(1).unwrap()),
             );
             let app = crate::public_router(state, None);
             let signer_task = tokio::spawn(async move {

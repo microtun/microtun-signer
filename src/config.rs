@@ -145,6 +145,10 @@ pub enum KeyAlgorithm {
     #[serde(rename = "fn-dsa-1024-exp")]
     #[value(name = "fn-dsa-1024-exp")]
     FnDsa1024Exp,
+    /// SLH-DSA-SHA2-128s (FIPS 205), pure mode over the digest bytes.
+    #[serde(rename = "slh-dsa-sha2-128s")]
+    #[value(name = "slh-dsa-sha2-128s")]
+    SlhDsaSha2_128s,
 }
 
 impl KeyAlgorithm {
@@ -157,12 +161,17 @@ impl KeyAlgorithm {
             Self::RsaPss4096 => "rsa-pss-4096",
             Self::FnDsa512Exp => "fn-dsa-512-exp",
             Self::FnDsa1024Exp => "fn-dsa-1024-exp",
+            Self::SlhDsaSha2_128s => "slh-dsa-sha2-128s",
         }
     }
 
     pub const fn rsa_bits(self) -> Option<usize> {
         match self {
-            Self::P256 | Self::Secp256k1 | Self::FnDsa512Exp | Self::FnDsa1024Exp => None,
+            Self::P256
+            | Self::Secp256k1
+            | Self::FnDsa512Exp
+            | Self::FnDsa1024Exp
+            | Self::SlhDsaSha2_128s => None,
             Self::RsaPss2048 => Some(2048),
             Self::RsaPss3072 => Some(3072),
             Self::RsaPss4096 => Some(4096),
@@ -893,6 +902,7 @@ Keys = ["test-key"]
         for (name, algorithm) in [
             ("fn-dsa-512-exp", KeyAlgorithm::FnDsa512Exp),
             ("fn-dsa-1024-exp", KeyAlgorithm::FnDsa1024Exp),
+            ("slh-dsa-sha2-128s", KeyAlgorithm::SlhDsaSha2_128s),
         ] {
             let fn_dsa = text.replace("Algorithm = \"p256\"", &format!("Algorithm = \"{name}\""));
             let config: Config = toml::from_str(&fn_dsa).unwrap();
@@ -909,6 +919,11 @@ Keys = ["test-key"]
             "fn-dsa",
             "fn-dsa-512",
             "fn-dsa-1024",
+            "slh-dsa",
+            "slh-dsa-128s",
+            "slh-dsa-sha2-128f",
+            "slh-dsa-shake-128s",
+            "hash-slh-dsa-sha2-128s",
         ] {
             let unsupported =
                 text.replace("Algorithm = \"p256\"", &format!("Algorithm = \"{name}\""));

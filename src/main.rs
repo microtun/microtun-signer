@@ -3,12 +3,18 @@ mod auth;
 mod authorization;
 mod client;
 mod config;
+mod crypto_pool;
+mod ecdsa_key;
 mod fingerprint;
+mod fn_dsa_key;
 mod generate;
 mod key;
 mod local;
 mod oauth;
+mod pq_key;
+mod rsa_pss_key;
 mod session_cache;
+mod slh_dsa_key;
 #[cfg(test)]
 mod test_github;
 
@@ -204,7 +210,14 @@ async fn run_server(config_path: PathBuf) -> Result<()> {
     .context("failed to initialize GitHub identity authentication client")?;
     let authorizer = Authorizer::new(config.policies.clone());
 
-    let state = AppState::new(keys.clone(), authenticator, authorizer);
+    let crypto_workers = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let crypto = Arc::new(
+        crypto_pool::CryptoPool::new(crypto_workers)
+            .context("failed to initialize crypto worker pool")?,
+    );
+    tracing::info!(crypto_workers, "crypto worker pool initialized");
+
+    let state = AppState::new(keys.clone(), authenticator, authorizer, crypto.clone());
 
     let app = public_router(state, config.server.client_ip_header_name());
 
@@ -216,7 +229,7 @@ async fn run_server(config_path: PathBuf) -> Result<()> {
         .layer(DefaultBodyLimit::max(8 * 1024))
         .layer(CatchPanicLayer::new())
         .layer(TraceLayer::new_for_http())
-        .with_state(AdminState::new(keys));
+        .with_state(AdminState::new(keys, crypto));
 
     let listener = tokio::net::TcpListener::bind(config.server.listen)
         .await

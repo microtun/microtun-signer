@@ -27,17 +27,13 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use clap::{Args, Subcommand};
-use k256::ecdsa::SigningKey as Secp256k1SigningKey;
-use p256::ecdsa::SigningKey as P256SigningKey;
-use pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
-use rsa::{RsaPrivateKey, pkcs1::DecodeRsaPrivateKey};
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
 use crate::{
     client::{PublicKeyArgs, SignArgs},
     config::KeyAlgorithm,
-    key::{FnDsaKey, UnlockedKeyMaterial, read_protected_file},
+    key::{UnlockedKeyMaterial, read_protected_file},
     valid_key_id,
 };
 
@@ -285,7 +281,7 @@ impl LocalStore {
         self.check_dir()?;
         // Owner-only, like any other private key file.
         let pem = read_protected_file(&path, 0o077, "local signing key")?;
-        parse_stored(&pem)
+        UnlockedKeyMaterial::parse_stored(&pem)
             .with_context(|| format!("{} is not a usable local signing key", path.display()))
             .map(Some)
     }
@@ -315,7 +311,7 @@ impl LocalStore {
 
     fn import(&self, key_id: &str, algorithm: KeyAlgorithm, pem: &str) -> Result<Outcome> {
         validate_local_key_id(key_id)?;
-        let key = parse_import(algorithm, pem)?;
+        let key = UnlockedKeyMaterial::parse_import(algorithm, pem)?;
         self.prepare_dir()?;
         if self.load_existing(key_id)?.is_none() && self.publish_private(key_id, &key)? {
             self.write_public(key_id, &key)?;
@@ -404,7 +400,7 @@ impl LocalStore {
     /// finished file is hard-linked into place, which fails if the name is
     /// taken. Returns false when another key got there first.
     fn publish_private(&self, key_id: &str, key: &UnlockedKeyMaterial) -> Result<bool> {
-        let pem = private_pem(key)?;
+        let pem = key.private_pem()?;
         let target = self.private_path(key_id);
         let staged = self.write_staged(key_id, pem.as_bytes(), 0o600)?;
         let linked = fs::hard_link(&staged, &target);
@@ -464,96 +460,6 @@ fn validate_local_key_id(key_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Parse a key file written by this store. The file says what it is.
-fn parse_stored(pem: &str) -> Result<UnlockedKeyMaterial> {
-    if let Ok(key) = P256SigningKey::from_pkcs8_pem(pem) {
-        return Ok(UnlockedKeyMaterial::P256(key));
-    }
-    if let Ok(key) = Secp256k1SigningKey::from_pkcs8_pem(pem) {
-        return Ok(UnlockedKeyMaterial::Secp256k1(key));
-    }
-    for algorithm in [KeyAlgorithm::FnDsa512Exp, KeyAlgorithm::FnDsa1024Exp] {
-        if let Ok(key) = FnDsaKey::from_pkcs8_pem(algorithm, pem) {
-            return Ok(UnlockedKeyMaterial::FnDsa(key));
-        }
-    }
-    let key = RsaPrivateKey::from_pkcs8_pem(pem).map_err(|_| {
-        anyhow!("expected an unencrypted PKCS#8 P-256, secp256k1, RSA or FN-DSA private key")
-    })?;
-    UnlockedKeyMaterial::from_rsa_private_key(key)
-}
-
-/// Parse a key handed to `local import`: PKCS#8, or the traditional SEC1/
-/// PKCS#1 PEM that `openssl ecparam -genkey` and older tools write.
-fn parse_import(algorithm: KeyAlgorithm, pem: &str) -> Result<UnlockedKeyMaterial> {
-    if pem.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----") || pem.contains("Proc-Type:") {
-        bail!(
-            "the key is passphrase-protected; local keys are stored unencrypted, so decrypt it first (openssl pkey -in encrypted.pem -out plain.pem)"
-        );
-    }
-    let invalid_pem = || {
-        anyhow!(
-            "the file is not an unencrypted PEM private key for --algorithm {}",
-            algorithm.as_str()
-        )
-    };
-    let key = match algorithm {
-        KeyAlgorithm::FnDsa512Exp | KeyAlgorithm::FnDsa1024Exp => {
-            FnDsaKey::from_pkcs8_pem(algorithm, pem)
-                .map(UnlockedKeyMaterial::FnDsa)
-                .map_err(|_| invalid_pem())?
-        }
-        KeyAlgorithm::P256 => P256SigningKey::from_pkcs8_pem(pem)
-            .ok()
-            .or_else(|| {
-                p256::SecretKey::from_sec1_pem(pem)
-                    .ok()
-                    .map(P256SigningKey::from)
-            })
-            .map(UnlockedKeyMaterial::P256)
-            .ok_or_else(invalid_pem)?,
-        KeyAlgorithm::Secp256k1 => Secp256k1SigningKey::from_pkcs8_pem(pem)
-            .ok()
-            .or_else(|| {
-                k256::SecretKey::from_sec1_pem(pem)
-                    .ok()
-                    .map(Secp256k1SigningKey::from)
-            })
-            .map(UnlockedKeyMaterial::Secp256k1)
-            .ok_or_else(invalid_pem)?,
-        KeyAlgorithm::RsaPss2048 | KeyAlgorithm::RsaPss3072 | KeyAlgorithm::RsaPss4096 => {
-            let key = RsaPrivateKey::from_pkcs8_pem(pem)
-                .ok()
-                .or_else(|| RsaPrivateKey::from_pkcs1_pem(pem).ok())
-                .ok_or_else(invalid_pem)?;
-            UnlockedKeyMaterial::from_rsa_private_key(key)?
-        }
-    };
-    if key.algorithm() != algorithm {
-        bail!(
-            "private key has algorithm {}, not {}",
-            key.algorithm().as_str(),
-            algorithm.as_str()
-        );
-    }
-    Ok(key)
-}
-
-fn private_pem(key: &UnlockedKeyMaterial) -> Result<Zeroizing<String>> {
-    match key {
-        UnlockedKeyMaterial::FnDsa(key) => key.private_pem(),
-        UnlockedKeyMaterial::P256(signing_key) => signing_key.to_pkcs8_pem(LineEnding::LF),
-        UnlockedKeyMaterial::Secp256k1(signing_key) => signing_key.to_pkcs8_pem(LineEnding::LF),
-        UnlockedKeyMaterial::RsaPss2048(signing_key)
-        | UnlockedKeyMaterial::RsaPss3072(signing_key)
-        | UnlockedKeyMaterial::RsaPss4096(signing_key) => {
-            let private: &RsaPrivateKey = signing_key.as_ref();
-            private.to_pkcs8_pem(LineEnding::LF)
-        }
-    }
-    .map_err(|_| anyhow!("failed to encode the private key as PKCS#8"))
-}
-
 fn public_pem(key: &UnlockedKeyMaterial) -> Result<String> {
     key.public_key_pem()
         .context("failed to encode the public key")
@@ -561,15 +467,18 @@ fn public_pem(key: &UnlockedKeyMaterial) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use k256::ecdsa::{Signature as Secp256k1Signature, VerifyingKey as Secp256k1VerifyingKey};
+    use k256::ecdsa::{
+        Signature as Secp256k1Signature, SigningKey as Secp256k1SigningKey,
+        VerifyingKey as Secp256k1VerifyingKey,
+    };
     use p256::ecdsa::{
-        Signature as P256Signature, VerifyingKey as P256VerifyingKey,
+        Signature as P256Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
         signature::hazmat::PrehashVerifier,
     };
-    use pkcs8::DecodePublicKey;
+    use pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, LineEnding};
     use rand::rngs::OsRng;
     use rsa::{
-        RsaPublicKey,
+        RsaPrivateKey, RsaPublicKey,
         pkcs1::EncodeRsaPrivateKey,
         pss::{Signature as RsaPssSignature, VerifyingKey as RsaPssVerifyingKey},
         traits::PublicKeyParts,
@@ -821,10 +730,10 @@ mod tests {
 
             // The stored PKCS#8 file round-trips through import, which
             // re-checks the degree and is idempotent for the same key.
-            let pem = private_pem(&key).unwrap();
+            let pem = key.private_pem().unwrap();
             assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
-            assert!(parse_import(other, &pem).is_err());
-            assert!(parse_import(KeyAlgorithm::P256, &pem).is_err());
+            assert!(UnlockedKeyMaterial::parse_import(other, &pem).is_err());
+            assert!(UnlockedKeyMaterial::parse_import(KeyAlgorithm::P256, &pem).is_err());
             assert_eq!(
                 store.import(id, algorithm, &pem).unwrap(),
                 Outcome::AlreadyPresent
@@ -836,6 +745,57 @@ mod tests {
             );
             assert_eq!(public_pem(&store.load(&imported).unwrap()).unwrap(), public);
         }
+    }
+
+    #[test]
+    fn init_and_import_slh_dsa_keys() {
+        use crate::slh_dsa_key;
+
+        let store = TempStore::new("slh-dsa");
+        let algorithm = KeyAlgorithm::SlhDsaSha2_128s;
+        let id = algorithm.as_str();
+        assert_eq!(store.init(id, algorithm).unwrap(), Outcome::Created);
+        assert_eq!(store.init(id, algorithm).unwrap(), Outcome::AlreadyPresent);
+        assert!(store.init(id, KeyAlgorithm::FnDsa512Exp).is_err());
+        assert!(store.init(id, KeyAlgorithm::P256).is_err());
+
+        // The stored file says what it is.
+        let key = store.load(id).unwrap();
+        assert_eq!(key.algorithm(), algorithm);
+        let UnlockedKeyMaterial::SlhDsa(slh_dsa) = &key else {
+            panic!("expected an SLH-DSA key");
+        };
+        let signature = key.sign_digest(&DIGEST).unwrap();
+        assert_eq!(signature.len(), slh_dsa_key::SIGNATURE_LEN);
+        assert!(slh_dsa_key::verify_digest(
+            slh_dsa.public_key(),
+            slh_dsa_key::CONTEXT,
+            &DIGEST,
+            &signature
+        ));
+
+        let pem = key.private_pem().unwrap();
+        assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
+        assert!(UnlockedKeyMaterial::parse_import(KeyAlgorithm::FnDsa512Exp, &pem).is_err());
+        assert!(UnlockedKeyMaterial::parse_import(KeyAlgorithm::P256, &pem).is_err());
+        assert_eq!(
+            store.import(id, algorithm, &pem).unwrap(),
+            Outcome::AlreadyPresent
+        );
+        assert_eq!(
+            store.import("imported-slh", algorithm, &pem).unwrap(),
+            Outcome::Created
+        );
+        assert_eq!(
+            public_pem(&store.load("imported-slh").unwrap()).unwrap(),
+            public_pem(&key).unwrap()
+        );
+
+        // Other key types are not mistaken for SLH-DSA.
+        let fn_dsa = UnlockedKeyMaterial::generate(KeyAlgorithm::FnDsa512Exp).unwrap();
+        assert!(
+            UnlockedKeyMaterial::parse_import(algorithm, &fn_dsa.private_pem().unwrap()).is_err()
+        );
     }
 
     #[test]
@@ -867,7 +827,12 @@ mod tests {
                         assert!(store.import("wrong-size", other, pem).is_err());
                     }
                 }
-                assert_eq!(parse_import(algorithm, pem).unwrap().algorithm(), algorithm);
+                assert_eq!(
+                    UnlockedKeyMaterial::parse_import(algorithm, pem)
+                        .unwrap()
+                        .algorithm(),
+                    algorithm
+                );
             }
             let id = algorithm.as_str();
             assert_eq!(
@@ -899,8 +864,8 @@ mod tests {
     fn unsupported_rsa_modulus_sizes_are_refused() {
         let private = RsaPrivateKey::new(&mut OsRng, 1024).unwrap();
         let pkcs8 = private.to_pkcs8_pem(LineEnding::LF).unwrap();
-        assert!(parse_stored(&pkcs8).is_err());
-        assert!(parse_import(KeyAlgorithm::RsaPss2048, &pkcs8).is_err());
+        assert!(UnlockedKeyMaterial::parse_stored(&pkcs8).is_err());
+        assert!(UnlockedKeyMaterial::parse_import(KeyAlgorithm::RsaPss2048, &pkcs8).is_err());
     }
 
     #[test]
@@ -1012,7 +977,10 @@ mod tests {
             Outcome::Created
         );
         assert_eq!(mode(&store.private_path("test-local-p256")), 0o600);
-        let expected = UnlockedKeyMaterial::P256(p256).public_key_pem().unwrap();
+        let expected = p256
+            .verifying_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap();
         assert_eq!(
             public_pem(&store.load("test-local-p256").unwrap()).unwrap(),
             expected
@@ -1047,8 +1015,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             public_pem(&store.load("test-local-k1").unwrap()).unwrap(),
-            UnlockedKeyMaterial::Secp256k1(Secp256k1SigningKey::from(k1))
-                .public_key_pem()
+            Secp256k1SigningKey::from(k1)
+                .verifying_key()
+                .to_public_key_pem(LineEnding::LF)
                 .unwrap()
         );
         // Stored keys are always PKCS#8, whatever was imported.

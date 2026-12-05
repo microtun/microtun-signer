@@ -1,7 +1,7 @@
 # microtun-signer
 
 A small Rust service and CLI for signing firmware digests with ECDSA, RSA-PSS,
-and experimental post-quantum FN-DSA.
+post-quantum SLH-DSA, and experimental post-quantum FN-DSA.
 
 <p align="center">
   <img src="assets/microtun-signer-mascot.png" alt="microtun-signer mascot: a superhero microchip signing firmware" width="420">
@@ -25,6 +25,7 @@ the `--algorithm` CLI option.
 | `rsa-pss-2048` | [RSA-PSS-2048](docs/rsa-pss.md) | 256 bytes |
 | `rsa-pss-3072` | [RSA-PSS-3072 (Espressif ESP32 SBV2)](docs/rsa-pss.md) | 384 bytes |
 | `rsa-pss-4096` | [RSA-PSS-4096](docs/rsa-pss.md) | 512 bytes |
+| `slh-dsa-sha2-128s` | [SLH-DSA-SHA2-128s](docs/slh-dsa.md) | 7856 bytes |
 | `fn-dsa-512-exp` | [FN-DSA-512 (experimental)](docs/fn-dsa.md) | 666 bytes |
 | `fn-dsa-1024-exp` | [FN-DSA-1024 (experimental)](docs/fn-dsa.md) | 1280 bytes |
 
@@ -57,6 +58,7 @@ or running service. Choose an algorithm from the table above:
 ```bash
 microtun-signer generate -a p256 -o firmware-signing-key.encrypted.pem
 microtun-signer generate -a rsa-pss-3072 -o esp32.encrypted.pem
+microtun-signer generate -a slh-dsa-sha2-128s -o firmware-slh-dsa.encrypted.pem
 microtun-signer generate -a fn-dsa-512-exp -o firmware-fn-dsa.encrypted.pem
 ```
 
@@ -281,6 +283,10 @@ method.
 - **RSA-PSS:** signs the supplied SHA-256 prehash using MGF1-SHA-256 and a
   32-byte salt. The signature size matches the RSA modulus size. See
   [RSA-PSS verification](docs/rsa-pss.md#verification).
+- **SLH-DSA:** signs the 32 digest bytes as the message in pure SLH-DSA
+  (not HashSLH-DSA), with the fixed domain separation context
+  `microtun-firmware-v1`. Signatures are 7856 bytes, and each takes about
+  150 ms to produce. See [SLH-DSA verification](docs/slh-dsa.md#verification).
 - **FN-DSA:** signs the supplied digest as a SHA-256 prehash (HashFN-DSA with
   the SHA-256 identifier) and the fixed domain separation context
   `microtun-firmware-v1`. Signatures use the fixed-size encoding (666 or
@@ -326,7 +332,7 @@ it cannot be combined with an explicit `--key-id`. It accepts a single
 bundle. Certificates are parsed to extract the SPKI, not verified for trust
 or validity. A certificate and standalone key have the same fingerprint if
 their DER SPKI encodings are identical. All signer algorithms, including
-experimental FN-DSA, are supported in public-key mode.
+SLH-DSA and experimental FN-DSA, are supported in public-key mode.
 
 For an OpenSSL-supported public key, verify the result independently with:
 
@@ -408,8 +414,9 @@ microtun-signer local import \
 
 The file must be an unencrypted private key in PEM format: PKCS#8 for all
 supported algorithms, or OpenSSL's traditional `EC PRIVATE KEY` (ECDSA) /
-`RSA PRIVATE KEY` (RSA). Experimental FN-DSA imports require the
-[signer-specific PKCS#8 encoding](docs/fn-dsa.md#key-encodings). The key is
+`RSA PRIVATE KEY` (RSA). SLH-DSA imports use the
+[RFC 9909 encoding](docs/slh-dsa.md#key-encodings). Experimental FN-DSA
+imports require the [signer-specific PKCS#8 encoding](docs/fn-dsa.md#key-encodings). The key is
 copied into the store as PKCS#8 and the original is left in place. Imports
 must match the requested algorithm, including the RSA modulus size or
 FN-DSA degree. Importing the same key again is a no-op; importing a different

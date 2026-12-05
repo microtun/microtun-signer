@@ -305,4 +305,9 @@ mod tests {
     fn generates_fn_dsa_1024_exp() {
         round_trip(KeyAlgorithm::FnDsa1024Exp, 1280);
     }
+
+    #[test]
+    fn generates_slh_dsa_sha2_128s() {
+        round_trip(KeyAlgorithm::SlhDsaSha2_128s, 7856);
+    }
 }

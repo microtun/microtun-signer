@@ -31,6 +31,7 @@ use crate::{
     auth::{AuthError, AuthPrincipal, AuthSource, Authenticator, OAuthFlowError},
     authorization::Authorizer,
     config::{KeyState, PolicyAction, valid_key_id, valid_keyring_name},
+    crypto_pool::CryptoPool,
     key::{
         KeyStore, KeyringMemberOutcome, KeyringUnlockError, SignError, UnlockError, UnlockOutcome,
     },
@@ -56,14 +57,21 @@ pub struct AppState {
     pub auth: Authenticator,
     pub authz: Authorizer,
     login_permits: Arc<Semaphore>,
+    crypto: Arc<CryptoPool>,
 }
 
 impl AppState {
-    pub fn new(keys: Arc<KeyStore>, auth: Authenticator, authz: Authorizer) -> Self {
+    pub fn new(
+        keys: Arc<KeyStore>,
+        auth: Authenticator,
+        authz: Authorizer,
+        crypto: Arc<CryptoPool>,
+    ) -> Self {
         Self {
             keys,
             auth,
             authz,
+            crypto,
             login_permits: Arc::new(Semaphore::new(LOGIN_MAX_CONCURRENT)),
         }
     }
@@ -171,6 +179,7 @@ fn login_rate_limit_response(error: GovernorError) -> axum::http::Response<Body>
 #[derive(Clone)]
 pub struct AdminState {
     pub keys: Arc<KeyStore>,
+    crypto: Arc<CryptoPool>,
     /// Allows one key decryption at a time. Each attempt runs a deliberately
     /// expensive KDF (scrypt may use up to 1 GiB), so concurrent attempts are
     /// queued rather than multiplied.
@@ -178,9 +187,10 @@ pub struct AdminState {
 }
 
 impl AdminState {
-    pub fn new(keys: Arc<KeyStore>) -> Self {
+    pub fn new(keys: Arc<KeyStore>, crypto: Arc<CryptoPool>) -> Self {
         Self {
             keys,
+            crypto,
             unlock_permits: Arc::new(Semaphore::new(1)),
         }
     }
@@ -920,8 +930,8 @@ pub async fn unlock_key(
     let passphrase = parse_unlock_request(&body, &request_id)?;
 
     // The KDF takes hundreds of milliseconds to seconds of CPU, so it runs on
-    // the blocking pool instead of stalling a runtime worker. The permit is
-    // moved into the blocking task: if the client disconnects, the permit is
+    // the dedicated crypto pool instead of stalling a runtime worker. The
+    // permit is moved into the job: if the client disconnects, the permit is
     // still held until the decryption actually finishes.
     let permit = state
         .unlock_permits
@@ -930,15 +940,17 @@ pub async fn unlock_key(
         .await
         .map_err(|_| unlock_task_failed(&request_id, key.id()))?;
     let keys = state.keys.clone();
-    let blocking_key_id = key.id().to_owned();
-    let unlock_result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        keys.get(&blocking_key_id)
-            .expect("key existence was checked before spawning")
-            .unlock(passphrase.as_str())
-    })
-    .await
-    .map_err(|_| unlock_task_failed(&request_id, key.id()))?;
+    let unlock_key_id = key.id().to_owned();
+    let unlock_result = state
+        .crypto
+        .run(move || {
+            let _permit = permit;
+            keys.get(&unlock_key_id)
+                .expect("key existence was checked before submission")
+                .unlock(passphrase.as_str())
+        })
+        .await
+        .map_err(|_| unlock_task_failed(&request_id, key.id()))?;
 
     let outcome = match unlock_result {
         Ok(outcome) => outcome,
@@ -1086,7 +1098,7 @@ pub async fn unlock_keyring(
     let passphrase = parse_unlock_request(&body, &request_id)?;
 
     // Same reasoning as unlock_key: one KDF at a time, off the runtime, with
-    // the permit held until the blocking work really finishes.
+    // the permit held until the crypto job really finishes.
     let permit = state
         .unlock_permits
         .clone()
@@ -1094,13 +1106,15 @@ pub async fn unlock_keyring(
         .await
         .map_err(|_| keyring_unlock_task_failed(&request_id, &keyring))?;
     let keys = state.keys.clone();
-    let blocking_keyring = keyring.clone();
-    let unlock_result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        keys.unlock_keyring(&blocking_keyring, passphrase.as_str())
-    })
-    .await
-    .map_err(|_| keyring_unlock_task_failed(&request_id, &keyring))?;
+    let unlock_keyring_name = keyring.clone();
+    let unlock_result = state
+        .crypto
+        .run(move || {
+            let _permit = permit;
+            keys.unlock_keyring(&unlock_keyring_name, passphrase.as_str())
+        })
+        .await
+        .map_err(|_| keyring_unlock_task_failed(&request_id, &keyring))?;
 
     let outcomes = match unlock_result {
         Ok(outcomes) => outcomes,
@@ -1331,12 +1345,21 @@ pub async fn create_signature(
         }
     };
 
-    let key = state
-        .keys
-        .get(&key_id)
-        .expect("validated key must remain present in immutable keyring");
     let firmware_digest = hex::encode(digest);
-    let signature = match key.sign_digest(&digest) {
+    // Signing is CPU-bound, and SLH-DSA takes a noticeable fraction of a
+    // second, so it must not hold up an async executor thread.
+    let keys = Arc::clone(&state.keys);
+    let signing_key_id = key_id.clone();
+    let signed = state
+        .crypto
+        .run(move || {
+            keys.get(&signing_key_id)
+                .expect("validated key must remain present in immutable keyring")
+                .sign_digest(&digest)
+        })
+        .await
+        .unwrap_or(Err(SignError::Failed));
+    let signature = match signed {
         Ok(signature) => signature,
         Err(SignError::Locked) => {
             return Err(ApiError::new(
@@ -1917,7 +1940,7 @@ mod tests {
                 include_str!("../tests/fixtures/test-p256-scrypt.pem"),
             ),
         ]);
-        AdminState::new(Arc::new(keys))
+        AdminState::new(Arc::new(keys), Arc::new(CryptoPool::new(1).unwrap()))
     }
 
     fn unlock_request(passphrase: &str) -> (HeaderMap, Bytes) {
@@ -1963,7 +1986,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrong_passphrase_is_rejected_through_the_blocking_path() {
+    async fn wrong_passphrase_is_rejected_through_the_crypto_pool() {
         let state = admin_state();
         let (headers, body) = unlock_request("wrong");
         let error = unlock_key(State(state.clone()), Path("prod".into()), headers, body)
@@ -1995,7 +2018,7 @@ mod tests {
                 keys: vec!["fw-a".into(), "fw-b".into()],
             }],
         );
-        AdminState::new(Arc::new(keys))
+        AdminState::new(Arc::new(keys), Arc::new(CryptoPool::new(1).unwrap()))
     }
 
     #[tokio::test]
