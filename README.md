@@ -7,21 +7,21 @@ post-quantum SLH-DSA, and experimental post-quantum FN-DSA.
   <img src="assets/microtun-signer-mascot.png" alt="microtun-signer mascot: a superhero microchip signing firmware" width="420">
 </p>
 
-- GitHub user authentication via OAuth (browser sign-in, PKCE, refresh tokens)
-  and GitHub Actions authentication via OIDC
-- Identity-based access policies for individual signing keys
-- Encrypted service keys, manually unlocked after every restart
-- Offline development signing with local keys (`--url local:`), without a service
+- GitHub user sign-in (OAuth with PKCE and refresh tokens) and GitHub Actions
+  sign-in (OIDC)
+- Per-key access policies based on identity
+- Encrypted service keys that an operator unlocks after every restart
+- Offline development signing with local keys (`--url local:`), no service needed
 
 ## Supported algorithms
 
-Use the algorithm identifier for the `Algorithm` field in `[[Key]]` and
-the `--algorithm` CLI option.
+Use these identifiers for `Algorithm` in `[[Key]]` and for `--algorithm` on
+the CLI.
 
 | Algorithm | Scheme | Signature size |
 | --- | --- | ---: |
 | `p256` (alias `secp256r1`) | [ECDSA P-256 (prime256v1)](docs/ecdsa.md) | 64 bytes |
-| `secp256k1` | [ECDSA (RPi Pico 2)](docs/ecdsa.md) | 64 bytes |
+| `secp256k1` | [ECDSA secp256k1 (RPi Pico 2)](docs/ecdsa.md) | 64 bytes |
 | `rsa-pss-2048` | [RSA-PSS-2048](docs/rsa-pss.md) | 256 bytes |
 | `rsa-pss-3072` | [RSA-PSS-3072 (Espressif ESP32 SBV2)](docs/rsa-pss.md) | 384 bytes |
 | `rsa-pss-4096` | [RSA-PSS-4096](docs/rsa-pss.md) | 512 bytes |
@@ -29,9 +29,9 @@ the `--algorithm` CLI option.
 | `fn-dsa-512-exp` | [FN-DSA-512 (experimental)](docs/fn-dsa.md) | 666 bytes |
 | `fn-dsa-1024-exp` | [FN-DSA-1024 (experimental)](docs/fn-dsa.md) | 1280 bytes |
 
-All algorithms are stateless and use the same service API, CLI, and local
-development store. The `-exp` algorithms track an unpublished FN-DSA draft;
-see [FN-DSA keys](#fn-dsa-keys) before using them.
+All algorithms are stateless and work the same way across the service, the CLI
+and local development keys. The `-exp` algorithms implement a pre-standard
+FN-DSA draft; read [FN-DSA signing](docs/fn-dsa.md) before using them.
 
 ## Build
 
@@ -42,195 +42,175 @@ cargo build --release --locked
 cp config.example.toml config.toml
 ```
 
-Edit `config.toml` with your server, GitHub, access-policy, and signing-key settings.
+The binary is `target/release/microtun-signer`; the Debian package installs it
+as `/usr/bin/microtun-signer`. The examples below call it `microtun-signer`.
+Most options can also be set through environment variables such as
+`MICROTUN_SIGNER_URL` and `MICROTUN_SIGNER_KEY_ID`; `--help` lists them.
 
-## Provision signing keys
+## Set up the service
 
-Each service key requires an encrypted PKCS#8 private key and a `[[Key]]`
-entry with an explicit `Algorithm` matching the key. RSA-PSS identifiers
-include the exact RSA modulus size; other sizes are not supported.
+### 1. Generate an encrypted key
 
-### Generate an encrypted key
-
-The offline `generate` subcommand requires no configuration, signer URL,
-or running service. Choose an algorithm from the table above:
+`generate` runs offline and needs no configuration:
 
 ```bash
-microtun-signer generate -a p256 -o firmware-signing-key.encrypted.pem
-microtun-signer generate -a rsa-pss-3072 -o esp32.encrypted.pem
-microtun-signer generate -a slh-dsa-sha2-128s -o firmware-slh-dsa.encrypted.pem
-microtun-signer generate -a fn-dsa-512-exp -o firmware-fn-dsa.encrypted.pem
+microtun-signer generate --algorithm p256 --output firmware-signing-key.encrypted.pem
+microtun-signer generate --algorithm rsa-pss-3072 --output esp32.encrypted.pem
 ```
 
-The command prompts twice for a nonempty passphrase with hidden terminal
-input. Passphrases are not accepted as command-line arguments or environment
-variables. Use a strong passphrase.
+It prompts twice for a passphrase and writes an encrypted PKCS#8 PEM
+(PBES2/AES-256-CBC, scrypt `N=16384, r=8, p=8`) with mode `0600`. No
+unencrypted key touches the disk, and an existing file (or symlink) at the
+destination is never overwritten. The destination's directory must already
+exist and support hard links. Short options are `-a` and `-o` (`--out` also
+works).
 
-The output is an `ENCRYPTED PRIVATE KEY` PKCS#8 PEM using PBES2/AES-256-CBC
-and scrypt (`N=16384`, `r=8`, `p=8`), with a fresh random salt and IV. No
-unencrypted private key is written to disk. The destination must not exist
-(including symlinks); its parent directory must exist and support hard links.
-Files are created with mode `0600`.
+You can also bring your own key, encrypted with PBES2/AES-256 and either scrypt
+(`r >= 8`, `N*p >= 2^17`) or PBKDF2-HMAC-SHA-256/512 with at least 600000
+iterations; [`config.example.toml`](config.example.toml) shows the OpenSSL
+command.
 
-The long options are `--algorithm` and `--output` (`--out` is also accepted).
-For unencrypted development keys, use [`local init`](#local-development-keys)
-instead.
+### 2. Configure it
 
-### Configure a key
-
-Install the encrypted PEM so the service user can read it (for example
-`root:microtun-signer`, mode `0640` on Debian), and configure its ID, algorithm,
-and path:
+Start from [`config.example.toml`](config.example.toml), which documents every
+setting. Install the key so the service can read it (on Debian,
+`root:microtun-signer`, mode `0640`) and add it:
 
 ```toml
 [[Key]]
 ID = "microtun-firmware-prod"
-Algorithm = "p256"
+Algorithm = "p256"   # must match the key, including the RSA size
 PEMPath = "/etc/microtun-signer/firmware-signing-key.encrypted.pem"
-State = "active"
+State = "active"     # default; "disabled" and "retired" keys cannot be unlocked or used
 ```
 
-Configure the identities and policies allowed to sign with the key in
-`config.toml`, using [`config.example.toml`](config.example.toml) as a
-starting point. The key starts locked and must be unlocked by an operator
-after each service restart.
+Then add the `[[Identity]]` and `[[Policy]]` entries that may sign with it.
 
-## Run the service
+### 3. Run it
 
 ```bash
-./target/release/microtun-signer --config config.toml serve
+microtun-signer --config config.toml serve
 ```
 
-The GitHub OAuth client secret is read from a systemd credential via
-`$CREDENTIALS_DIRECTORY/<credential-name>`; it is not stored in `config.toml`.
+Without `--config`, `serve` reads `/etc/microtun-signer/config.toml`.
 
-`[Server] PublicURL` must be the URL users reach the signer at, and the GitHub
-OAuth App's **Authorization callback URL** must be set to
-`<PublicURL>/v1/auth/github/callback`. Device Flow does not need to be enabled
-on the OAuth App.
+- **Public URL.** Set `[Server] PublicURL` to the URL users reach the signer
+  at, and set the GitHub OAuth App's **Authorization callback URL** to
+  `<PublicURL>/v1/auth/github/callback`.
+- **OAuth client secret.** It is not stored in `config.toml`; the service reads
+  it from the systemd credential `$CREDENTIALS_DIRECTORY/<credential-name>`. For
+  local development, point `CREDENTIALS_DIRECTORY` at a private directory
+  holding the secret.
+- **TLS.** The service speaks plain HTTP. For anything other than loopback, put
+  a trusted TLS reverse proxy in front of it.
 
-For local development, you can point `CREDENTIALS_DIRECTORY` at a private directory containing the secret.
+### 4. Unlock keys
 
-The public listener is plain HTTP. Use a trusted TLS reverse proxy for non-loopback deployments.
-
-## Unlock a key
-
-Keys start locked after every service restart.
+Every key starts locked, including after each restart. On the signer host, an
+operator unlocks it over the local admin socket:
 
 ```bash
-./target/release/microtun-signer unlock -k microtun-firmware-prod
+microtun-signer unlock --key-id microtun-firmware-prod
 ```
 
-The passphrase is entered interactively and is not accepted through command-line arguments or environment variables.
+The passphrase is read from the terminal only, never from arguments or
+environment variables. `unlock` connects to `/run/microtun-signer/admin.sock`
+by default (override with `--socket`, or with `--config` to use the socket from
+that file). Operators need access to that socket, not to the configuration or
+key files; [`debian/README.Debian`](debian/README.Debian) explains the group
+setup.
 
-### Unlock several keys at once
+#### Keyrings
 
-Keys encrypted with the same passphrase can be grouped in a top-level
-`[[Keyring]]`. The keyring explicitly owns its member list:
+Keys that share a passphrase can be grouped in a `[[Keyring]]` and unlocked with
+one prompt:
 
 ```toml
 [[Keyring]]
 ID = "firmware-prod"
 Keys = ["microtun-p256-prod", "microtun-esp32-prod"]
-
-[[Key]]
-ID = "microtun-p256-prod"
-Algorithm = "p256"
-PEMPath = "/etc/microtun-signer/p256-prod.encrypted.pem"
-
-[[Key]]
-ID = "microtun-esp32-prod"
-Algorithm = "rsa-pss-3072"
-PEMPath = "/etc/microtun-signer/esp32-prod.encrypted.pem"
 ```
-
-Keyring IDs must be unique, `Keys` must contain at least one existing key ID,
-and each key can belong to at most one keyring. Keys not listed in a keyring
-can still be unlocked individually. The `Keyring` field on `[[Key]]` is no
-longer supported.
 
 ```bash
-./target/release/microtun-signer unlock --keyring firmware-prod
+microtun-signer unlock --keyring firmware-prod
 ```
 
-One passphrase prompt unlocks every active key in the keyring. The unlock is
-all-or-nothing: if the passphrase doesn't open every locked, active member,
-none of them are unlocked and the command names the keys that didn't match.
-Keys that are already unlocked are left alone, and retired or disabled keys are
-skipped. Results follow the order of the keyring's `Keys` list. Individual keys
-in a keyring can still be unlocked with `--key-id`.
+The unlock is all-or-nothing: if the passphrase fails for any locked, active
+member, nothing is unlocked and the command names the keys that didn't match.
+Already-unlocked keys are left alone, and disabled or retired keys are skipped.
+A key can belong to at most one keyring, and every key can still be unlocked on
+its own with `--key-id`.
 
 ## Sign firmware
 
-### GitHub user
+`sign` takes a base64-encoded 32-byte SHA-256 digest and, on success, prints
+only the base64 signature to stdout.
+
+### As a GitHub user
 
 ```bash
-./target/release/microtun-signer sign \
+microtun-signer sign \
   --url https://signer.example.com/ \
   --github-login \
   --key-id microtun-firmware-prod \
   --digest "$DIGEST_BASE64"
 ```
 
-The first run prints a sign-in URL and a verification code, and opens the URL
-in your browser (pass `--no-browser` to only print it). The signer shows a
-confirmation page with the same code; check that it matches your terminal and
-press the button. After you sign in with GitHub, the browser is redirected to a
-temporary listener the CLI opened on `127.0.0.1`, and the command continues.
-The browser therefore has to run on the same machine as the CLI, and it must
-accept cookies from the signer.
+The first run prints a sign-in URL and a verification code and opens the URL in
+your browser (`--no-browser` only prints it). On the signer's page, check that
+the code matches your terminal and confirm. After you sign in with GitHub, the
+browser returns to a temporary listener the CLI opened on `127.0.0.1`, so the
+browser must run on the same machine as the CLI and accept cookies from the
+signer.
 
-Never press the button on a sign-in page you reached through a link someone
-sent you, or whose code no terminal of yours is showing: that sign-in belongs
-to whoever built the link.
+**Never confirm a sign-in page you reached through someone else's link, or
+whose code none of your terminals is showing.** That sign-in belongs to whoever
+made the link.
 
 How it works:
 
-- The signer is a small OAuth 2.0 authorization server for the CLI. The CLI
-  runs the authorization code flow with PKCE against it, using a loopback
-  redirect URI ([RFC 8252](https://www.rfc-editor.org/rfc/rfc8252)).
-- A sign-in URL proves nothing about who built it, and GitHub does not ask
-  again once the OAuth App is authorized. The signer therefore starts nothing
-  until you confirm on its own page, accepts that confirmation only from the
-  page it served to your browser, and completes GitHub's redirect only in the
-  browser that confirmed. A link prepared by someone else, whether to the
-  signer or straight to GitHub, does not sign anyone in by being opened.
-- The signer then sends the browser on to GitHub, exchanges GitHub's code itself
-  with the client secret, checks that the account is a configured identity
-  with two-factor authentication enabled, and revokes the GitHub token again.
-  GitHub credentials never reach the CLI.
-- The CLI receives a short-lived access token (`OAuthSessionTTLSeconds`,
-  default 15 minutes) and a refresh token, and caches both (see below). Later
-  runs reuse the access token, or silently trade the
-  refresh token for a new pair, until `OAuthRefreshTTLSeconds` (default 8
-  hours, `0` to disable refresh tokens) has passed since the GitHub sign-in.
-  Then the browser is needed again.
-- Refresh tokens are single-use and rotate on every refresh. Presenting an
-  already-used refresh token revokes that whole login. Refreshing does not go
-  back to GitHub, so a change to the account (for example 2FA being turned
-  off) takes effect at the next browser sign-in.
+- The signer is a small OAuth 2.0 authorization server for the CLI, which uses
+  the authorization code flow with PKCE and a loopback redirect
+  ([RFC 8252](https://www.rfc-editor.org/rfc/rfc8252)).
+- Because GitHub doesn't ask again once the OAuth App is authorized, the signer
+  does nothing until you confirm on its own page, and finishes GitHub's redirect
+  only in the browser that confirmed. Opening a link someone else prepared, to
+  the signer or to GitHub, signs no one in.
+- The signer exchanges GitHub's code itself, checks that the account is a
+  configured identity with two-factor authentication enabled, and revokes the
+  GitHub token. GitHub credentials never reach the CLI.
+- The CLI gets a short-lived access token (`OAuthSessionTTLSeconds`, default
+  15 minutes) and a refresh token. Later runs reuse or silently refresh them
+  until `OAuthRefreshTTLSeconds` (default 8 hours; `0` disables refresh tokens)
+  has passed since the GitHub sign-in.
+- Refresh tokens are single-use; reusing one revokes the whole login.
+  Refreshing doesn't contact GitHub, so account changes (such as 2FA being
+  turned off) apply at the next browser sign-in.
 
-The cached session is kept in the operating system's credential store:
-Keychain on macOS, and the Secret Service (GNOME Keyring, KWallet, ...) on
-Linux. Where there is none, typically on a headless machine, it falls back to
-a file readable only by you under `$XDG_RUNTIME_DIR` (or the user cache
-directory). Set `MICROTUN_SIGNER_SESSION_CACHE_DIR` to an absolute path to use
-a file in that directory instead of the credential store.
+The session is cached in the OS credential store (Keychain on macOS, Secret
+Service on Linux). Without one, typically on a headless machine, it goes in a
+file readable only by you under `$XDG_RUNTIME_DIR` (or the user cache
+directory). Set `MICROTUN_SIGNER_SESSION_CACHE_DIR` to an absolute path to
+always use a file there.
 
-End the session early, on the signer and locally, with:
+To end the session on the signer and locally:
 
 ```bash
-./target/release/microtun-signer logout --url https://signer.example.com/
+microtun-signer logout --url https://signer.example.com/
 ```
 
-### GitHub Actions
+### From GitHub Actions
 
-Grant the signing job `id-token: write` permission, then call the CLI directly:
+The job needs `id-token: write` and must run in the GitHub Environment named by
+the identity's `RequiredEnvironment`, which sign policies require. With the
+example configuration, the job must also be in `.github/workflows/release.yml`
+and triggered by pushing a protected tag:
 
 ```yaml
 jobs:
   sign:
     runs-on: ubuntu-latest
+    environment: firmware-signing
     permissions:
       contents: read
       id-token: write
@@ -246,164 +226,136 @@ jobs:
             --digest "$DIGEST_BASE64"
 ```
 
-Each `sign` invocation requests its own fresh OIDC JWT using GitHub's
-`ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` environment
-variables, and sends it directly as the signing API bearer token. No token is
-cached or printed. `--audience` defaults to `microtun-signer`, matching the
-server's default `[GitHubActions] Audience`; if the server is configured with a
-different audience, pass `--audience "your-configured-audience"` alongside
-`--github-actions`.
+Each `sign` requests a fresh OIDC token and uses it as the bearer token; nothing
+is cached or printed. `--audience` defaults to `microtun-signer`, matching the
+server's default `[GitHubActions] Audience`.
 
-When no other credential is selected, the CLI also automatically uses GitHub
-Actions OIDC if `ACTIONS_ID_TOKEN_REQUEST_URL` is present, so the
-`--github-actions` flag may be omitted in such a job. `--github-actions` takes
-precedence over `MICROTUN_SIGNER_TOKEN`/`--token` when explicitly supplied;
-`--github-login` is mutually exclusive with `--github-actions`. An explicitly
-provided bearer token takes precedence over automatic OIDC detection.
-
-### Existing bearer token
+### With an existing bearer token
 
 ```bash
-MICROTUN_SIGNER_TOKEN="$TOKEN" \
-  ./target/release/microtun-signer sign \
+MICROTUN_SIGNER_TOKEN="$TOKEN" microtun-signer sign \
   --url https://signer.example.com/ \
   --key-id microtun-firmware-prod \
   --digest "$DIGEST_BASE64"
 ```
 
+`--token` also works, but the environment variable keeps the token out of the
+process list.
+
+### How the credential is chosen
+
+1. `--github-login` or `--github-actions`, if given (not both).
+2. Otherwise `--token` / `MICROTUN_SIGNER_TOKEN`, if set.
+3. Otherwise GitHub Actions OIDC, if `ACTIONS_ID_TOKEN_REQUEST_URL` is set, so
+   `--github-actions` can be left out inside a job.
+
 ## Signature formats
 
-`sign` accepts a base64-encoded 32-byte SHA-256 firmware digest and writes
-only the base64 signature to stdout on success, regardless of authentication
-method.
-
-- **ECDSA:** signs the supplied digest as a prehash (not hashed again).
-  Signatures use fixed-width `r || s` (two 32-byte big-endian integers),
-  not ASN.1 DER. See [ECDSA verification](docs/ecdsa.md#verification).
-- **RSA-PSS:** signs the supplied SHA-256 prehash using MGF1-SHA-256 and a
-  32-byte salt. The signature size matches the RSA modulus size. See
-  [RSA-PSS verification](docs/rsa-pss.md#verification).
-- **SLH-DSA:** signs the 32 digest bytes as the message in pure SLH-DSA
-  (not HashSLH-DSA), with the fixed domain separation context
-  `microtun-firmware-v1`. Signatures are 7856 bytes, and each takes about
-  150 ms to produce. See [SLH-DSA verification](docs/slh-dsa.md#verification).
-- **FN-DSA:** signs the supplied digest as a SHA-256 prehash (HashFN-DSA with
-  the SHA-256 identifier) and the fixed domain separation context
-  `microtun-firmware-v1`. Signatures use the fixed-size encoding (666 or
-  1280 bytes). See
+- **ECDSA:** signs the digest as a prehash (not hashed again). The signature
+  is fixed-width `r || s` (two 32-byte big-endian integers), not ASN.1 DER.
+  See [ECDSA verification](docs/ecdsa.md#verification).
+- **RSA-PSS:** signs the digest as a SHA-256 prehash with MGF1-SHA-256 and a
+  32-byte salt. See [RSA-PSS verification](docs/rsa-pss.md#verification).
+- **SLH-DSA:** signs the 32 digest bytes as the message with pure SLH-DSA (not
+  HashSLH-DSA) and the context `microtun-firmware-v1`. Each signature takes
+  about 150 ms. See [SLH-DSA verification](docs/slh-dsa.md#verification).
+- **FN-DSA:** signs the digest as a SHA-256 prehash (HashFN-DSA) with the
+  context `microtun-firmware-v1`, using the fixed-size signature encoding. See
   [FN-DSA verification](docs/fn-dsa.md#verification).
+
+Signature sizes are in the [algorithm table](#supported-algorithms).
 
 ## Get a public key
 
 ```bash
-./target/release/microtun-signer public-key \
+microtun-signer public-key \
   --url https://signer.example.com/ \
   --key-id microtun-firmware-prod
 ```
 
-On success, the command writes the PEM-encoded SubjectPublicKeyInfo public key to stdout. The signing key must be unlocked before its public key is available.
+Prints the PEM-encoded SubjectPublicKeyInfo. The key must be unlocked.
 
-## Fingerprint a signing public key or certificate
+## Fingerprint a public key or certificate
 
-Use `fingerprint` to print the SHA-256 digest of the DER-encoded
-SubjectPublicKeyInfo (SPKI) as 64 lowercase hexadecimal characters followed
-by a newline. This identifies the signing public key, not the signer's TLS
-certificate or the complete X.509 certificate. PEM line endings do not affect
-its value.
+`fingerprint` prints the SHA-256 of the DER-encoded SubjectPublicKeyInfo as 64
+lowercase hex characters. It identifies the signing key, not the signer's TLS
+certificate or the whole X.509 certificate, so a certificate and its bare public
+key have the same fingerprint.
 
 ```bash
-# Fetch a signing public key from a remote signer (no login needed).
+# From a signer (no sign-in needed; the key must be unlocked).
 microtun-signer fingerprint --url https://signer.example.com/ \
   --key-id microtun-firmware-prod
 
-# Fingerprint a local public-key PEM or X.509 certificate containing that key.
+# From a local PUBLIC KEY or CERTIFICATE PEM, fully offline.
 microtun-signer fingerprint --pem firmware.pub.pem
 microtun-signer fingerprint --pem firmware-cert.pem
 
-# Derive the public key from a local development store.
+# From a local development key.
 microtun-signer fingerprint --url local: --key-id my-project-p256
 ```
 
-Remote mode uses the existing public-key endpoint; the signing key must be
-unlocked. `MICROTUN_SIGNER_URL` and `MICROTUN_SIGNER_KEY_ID` work as defaults.
-`--pem` (`-p`) works entirely offline and ignores those environment defaults;
-it cannot be combined with an explicit `--key-id`. It accepts a single
-`PUBLIC KEY` or X.509 `CERTIFICATE` PEM, not a private key or certificate
-bundle. Certificates are parsed to extract the SPKI, not verified for trust
-or validity. A certificate and standalone key have the same fingerprint if
-their DER SPKI encodings are identical. All signer algorithms, including
-SLH-DSA and experimental FN-DSA, are supported in public-key mode.
+`--pem` takes a single public key or certificate (not a private key or a
+bundle), works with every algorithm, and cannot be combined with `--key-id`.
+Certificates are only parsed, not checked for trust or validity.
 
-For an OpenSSL-supported public key, verify the result independently with:
+To cross-check with OpenSSL (for a certificate, extract the key first with
+`openssl x509 -in firmware-cert.pem -pubkey -noout`):
 
 ```bash
 openssl pkey -pubin -in firmware.pub.pem -outform DER | openssl dgst -sha256
 ```
 
-For a certificate, first extract its public key with
-`openssl x509 -in firmware-cert.pem -pubkey -noout`.
-Compare the fingerprint against a trusted reference before relying on it;
-fetching a fingerprint alone does not establish trust in the signer.
+A fingerprint fetched from a signer only means something once you compare it
+with a reference you already trust.
 
 ## Local development keys
 
-For development builds and tests that have no reason to reach a signer
-service, `--url local:` makes `sign`, `public-key`, and `fingerprint` work on
-this machine with an unencrypted key file. Nothing listens, nobody signs in,
-and nothing is unlocked; the command lines, the digest input, and the
-signature, public-key, and fingerprint output are exactly those of a remote
-signer, so a build system only has to change the URL.
+With `--url local:`, `sign`, `public-key` and `fingerprint` use an unencrypted
+key on this machine: no service, no sign-in, no unlocking. Inputs and outputs
+are identical to a remote signer, so a build system only has to change the URL.
 
 ```bash
 # Once per machine and key:
-./target/release/microtun-signer local init \
-  --key-id my-project-p256 --algorithm p256
+microtun-signer local init --key-id my-project-p256 --algorithm p256
 
-./target/release/microtun-signer public-key \
-  --url local: --key-id my-project-p256
-
-./target/release/microtun-signer sign \
-  --url local: --key-id my-project-p256 --digest "$DIGEST_BASE64"
+microtun-signer public-key --url local: --key-id my-project-p256
+microtun-signer sign --url local: --key-id my-project-p256 --digest "$DIGEST_BASE64"
 ```
 
-`local init` supports every algorithm in the table above. It does nothing if the key already exists with the requested
-algorithm, and fails if the algorithm (including RSA size) differs, so it is
-safe to run from setup scripts and CI.
+`local init` supports every algorithm. It does nothing if the key already exists
+with the same algorithm and fails if the algorithm (including RSA size)
+differs, so it is safe in setup scripts and CI.
 
-```bash
-microtun-signer local init --key-id my-project-rsa --algorithm rsa-pss-3072
-```
-
-Do not ship anything signed with a local development key, and remember that a device
-provisioned to trust one (for example through eFuses or OTP) depends on that
-key file from then on: back it up like any other key you cannot regenerate.
+Never ship anything signed with a development key. A device provisioned to
+trust one (for example through eFuses or OTP) depends on that key file from
+then on, so back it up like any key you can't replace.
 
 ### Where the keys are
 
 Each key is `<key-id>.pem` (unencrypted PKCS#8, mode `0600`) with a derived
 `<key-id>.pub.pem` beside it, in the first of:
 
-1. `--dir` (the `local` subcommands only),
-2. the directory in the URL: `--url local:/absolute/dir`,
-3. `MICROTUN_SIGNER_LOCAL_DIR` (an absolute path),
-4. `microtun-signer/local` in the user data directory
-   (`$XDG_DATA_HOME` or `~/.local/share` on Linux,
-   `~/Library/Application Support` on macOS).
+1. `--dir` (`local` subcommands only)
+2. the URL's directory: `--url local:/absolute/dir`
+3. `MICROTUN_SIGNER_LOCAL_DIR` (an absolute path)
+4. `microtun-signer/local` in the user data directory (`$XDG_DATA_HOME` or
+   `~/.local/share` on Linux, `~/Library/Application Support` on macOS)
 
-The default is deliberately outside any source tree, so keys survive
-`git clean` and are shared by all checkouts. Use a `local:/absolute/dir` URL
-for a throwaway store, for example one per CI job or test run. The directory
-is created with mode `0700` and is refused if group or other users can write
-to it; key files are refused if they are readable by anyone but their owner.
+The default lives outside any source tree, so keys survive `git clean` and are
+shared by all checkouts. Use `local:/absolute/dir` for a throwaway store, such
+as one per CI job. The directory is created with mode `0700` and refused if
+others can write to it; key files are refused if anyone but the owner can read
+them.
 
 ```bash
-microtun-signer local list                           # <key-id><TAB><algorithm>
-microtun-signer local path                           # the store directory
-microtun-signer local path --key-id my-project-p256     # that key's .pub.pem file
+microtun-signer local list                          # <key-id><TAB><algorithm>
+microtun-signer local path                          # the store directory
+microtun-signer local path --key-id my-project-p256 # that key's .pub.pem
 ```
 
-The `.pub.pem` file is a convenience for build systems that want a file to
-depend on; `public-key` always derives its output from the private key.
+The `.pub.pem` file is there for build systems that want a file to depend on;
+`public-key` always derives its output from the private key.
 
 ### Import an existing development key
 
@@ -412,53 +364,30 @@ microtun-signer local import \
   --key-id my-project-k1 --algorithm secp256k1 --pem old-dev-key.pem
 ```
 
-The file must be an unencrypted private key in PEM format: PKCS#8 for all
-supported algorithms, or OpenSSL's traditional `EC PRIVATE KEY` (ECDSA) /
-`RSA PRIVATE KEY` (RSA). SLH-DSA imports use the
-[RFC 9909 encoding](docs/slh-dsa.md#key-encodings). Experimental FN-DSA
-imports require the [signer-specific PKCS#8 encoding](docs/fn-dsa.md#key-encodings). The key is
-copied into the store as PKCS#8 and the original is left in place. Imports
-must match the requested algorithm, including the RSA modulus size or
-FN-DSA degree. Importing the same key again is a no-op; importing a different
-key under an existing ID is refused.
+The file must be an unencrypted PEM private key: PKCS#8 for any algorithm, or
+OpenSSL's traditional `EC PRIVATE KEY` / `RSA PRIVATE KEY`. SLH-DSA keys use
+the [RFC 9909 encoding](docs/slh-dsa.md#key-encodings) and FN-DSA keys the
+[signer-specific encoding](docs/fn-dsa.md#key-encodings). The key must match
+`--algorithm` (including RSA size or FN-DSA degree) and is copied into the
+store, leaving the original in place. Re-importing the same key does nothing;
+importing a different key under an existing ID is refused.
 
 ## API
 
 ```text
 GET  /healthz
-GET  /version
+GET  /version                    {"version": "<package version>"}
 GET  /v1/auth/authorize          OAuth 2.0 authorization endpoint (confirmation page)
-POST /v1/auth/authorize          The confirmation page's form (redirects to GitHub)
-GET  /v1/auth/github/callback    GitHub redirects the browser back here
+POST /v1/auth/authorize          Confirmation form (redirects to GitHub)
+GET  /v1/auth/github/callback    GitHub's redirect back to the signer
 POST /v1/auth/token              OAuth 2.0 token endpoint (authorization_code, refresh_token)
 POST /v1/auth/revoke             OAuth 2.0 token revocation
 GET  /v1/public-key/{key_id}
-POST /v1/sign/{key_id}
+POST /v1/sign/{key_id}           {"digest": "<base64 SHA-256>"} -> {"signature": "<base64>"}
 ```
 
-The version endpoint returns the running package version:
-
-```json
-{
-  "version": "0.14.0"
-}
-```
-
-Signing requests use:
-
-```json
-{
-  "digest": "<32-byte-SHA-256-digest-as-base64>"
-}
-```
-
-Successful responses use:
-
-```json
-{
-  "signature": "<base64-signature>"
-}
-```
+Unlocking uses a separate admin API on the local Unix socket only; never
+expose or reverse-proxy it.
 
 ## Development
 
@@ -471,18 +400,25 @@ cargo test --all-targets --locked
 
 ## Deployment notes
 
-- Debian/systemd files are in `debian/` and `deploy/`.
-- Restarting the service locks all keys again and invalidates all human sessions, including their refresh tokens.
-- GitHub Actions signing policies are configured in `config.toml`; start from `config.example.toml`.
-- Release tags must be `vX.Y.Z` and match both `Cargo.toml` and `debian/changelog`.
+- Debian/systemd files are in `debian/` and `deploy/`; see
+  [`debian/README.Debian`](debian/README.Debian).
+- Restarting the service locks all keys and ends all GitHub user sessions,
+  including refresh tokens.
+- Release tags must be `vX.Y.Z` and match both `Cargo.toml` and
+  `debian/changelog`.
 
 ### Upgrading older configurations
 
-Replace the former `rsa-pss` algorithm identifier with the size-specific
-identifier matching the existing key. Supported RSA keys do not need to be
-regenerated or re-encrypted. Existing local RSA keys are recognized
-under their size-specific algorithm automatically; the former `--rsa-bits`
-flag is no longer used.
+- Replace the `rsa-pss` algorithm with the size-specific identifier matching
+  the key (`rsa-pss-2048`, `-3072` or `-4096`). Keys don't need to be
+  regenerated or re-encrypted, and existing local RSA keys are recognized
+  automatically. `--rsa-bits` is gone.
+- Move `Keyring = "..."` from each `[[Key]]` into a top-level `[[Keyring]]`
+  with a `Keys` list.
+- Remove `PassphraseCredential` from `[[Key]]`; keys are now always unlocked
+  with `microtun-signer unlock`.
+- The GitHub OAuth App no longer needs Device Flow enabled, but it does need
+  the callback URL described in [Run it](#3-run-it).
 
 ## Contributing
 
@@ -490,7 +426,8 @@ Contributions are welcome. Before a contribution can be merged, the contributor
 must complete the applicable Contributor License Agreement (CLA). Contributions
 made on behalf of an employer or other organization may also require an entity
 CLA or equivalent authorization. See [`CONTRIBUTING.md`](CONTRIBUTING.md), the
-[`Individual CLA`](https://github.com/microtun/legal/blob/main/CLA-INDIVIDUAL.md), and the [`Entity CLA`](https://github.com/microtun/legal/blob/main/CLA-ENTITY.md)
+[Individual CLA](https://github.com/microtun/legal/blob/main/CLA-INDIVIDUAL.md),
+and the [Entity CLA](https://github.com/microtun/legal/blob/main/CLA-ENTITY.md)
 for details.
 
 ## License

@@ -1,84 +1,45 @@
 microtun-signer for Debian
-====================================
+==========================
 
-The package intentionally installs the systemd unit disabled and does not start
-it during installation. The installed /etc/microtun-signer/config.toml
-is an example configuration and must be reviewed before first use.
+The package installs the systemd unit disabled and does not start it. The
+installed /etc/microtun-signer/config.toml is an example and must be edited
+before first use.
 
-The package creates the dedicated microtun-signer system user and group,
-and a separate microtun-signer-operators group, during configuration. If an
-encrypted signing key is stored under /etc/microtun-signer, a typical
-secure ownership/mode is:
+The single /usr/bin/microtun-signer executable provides every subcommand:
+serve, generate, unlock, sign, public-key, fingerprint, logout and local. Run
+`microtun-signer <subcommand> --help` for details; the project's README.md
+covers signing, verification and the supported algorithms.
 
-  root:microtun-signer 0640
+Users and groups
+----------------
 
-Do not add operators to the microtun-signer group: that group can read
-the encrypted key file and the configuration. The application enforces that
-key files are regular files (not symlinks), are owned by root or the service
-user, are not group-writable, and are not accessible by other users.
+postinst creates a microtun-signer system user and two groups, which must stay
+separate (both are kept if the package is purged):
 
-Keys must be encrypted with PBES2/AES-256 and a strong KDF; weaker files are
-refused at startup. To generate a fresh encrypted key using the installed CLI:
-
-  sudo microtun-signer generate -a p256 \
-    -o /etc/microtun-signer/firmware-signing-key.encrypted.pem
-  sudo chown root:microtun-signer /etc/microtun-signer/firmware-signing-key.encrypted.pem
-  sudo chmod 0640 /etc/microtun-signer/firmware-signing-key.encrypted.pem
-
-The command prompts for and confirms the passphrase with hidden input. It
-creates a new mode-0600 PKCS#8 PEM using AES-256-CBC and scrypt, refusing to
-replace any existing file. Supported -a values are p256 (alias secp256r1),
-secp256k1, rsa-pss-2048, rsa-pss-3072 and rsa-pss-4096. Set Algorithm and
-PEMPath in config.toml to match the generated key.
-
-Alternatively, to encrypt an existing private key with OpenSSL:
-
-  openssl pkcs8 -topk8 -v2 aes-256-cbc -scrypt \
-    -scrypt_N 16384 -scrypt_r 8 -scrypt_p 8 \
-    -in plain-key.pem -out firmware-signing-key.encrypted.pem
-
-(PBKDF2-HMAC-SHA-256 with at least 600000 iterations is also accepted:
--v2prf hmacWithSHA256 -iter 600000.)
-
-RSA signing keys must specify Algorithm = "rsa-pss-2048", "rsa-pss-3072",
-or "rsa-pss-4096" in config.toml, matching the actual key size. When upgrading
-from the former "rsa-pss" identifier, update the configuration before starting
-the service; existing keys of supported sizes do not need to be regenerated.
-
-Signing-key passphrases are intentionally not systemd credentials. Every active
-key starts locked after service startup.
-
-Operator access
----------------
-
-Two groups are involved, and they must stay separate:
-
-  microtun-signer   The service's own group. Can read the encrypted
-                             key file and config.toml. Only the service user
-                             belongs here.
+  microtun-signer            The service's group. Can read config.toml and the
+                             encrypted key files. Only the service user
+                             belongs here; never add people to it.
   microtun-signer-operators  People who unlock keys. Can reach the admin
-                             socket, nothing else.
+                             socket and nothing else.
 
-The pieces that connect them are all shipped by this package:
+The packaged unit and example configuration connect them:
 
-  - postinst creates both groups (they are kept if the package is purged).
-  - The unit sets SupplementaryGroups=microtun-signer-operators, so the service
-    may hand its socket to that group, and RuntimeDirectoryMode=0751, so
-    operators can reach the socket without being able to list the directory.
-  - The example config sets Server.AdminSocketGroup = "microtun-signer-operators".
-    The service creates /run/microtun-signer/admin.sock as
+  - The unit sets SupplementaryGroups=microtun-signer-operators, so the
+    service can hand its socket to that group, and RuntimeDirectoryMode=0751,
+    so operators can reach the socket without listing the directory.
+  - The example config sets Server.AdminSocketGroup = "microtun-signer-operators",
+    so the service creates /run/microtun-signer/admin.sock as
     microtun-signer:microtun-signer-operators, mode 0660.
 
-To grant a person operator rights:
+To make someone an operator:
 
   adduser alice microtun-signer-operators
 
-Group membership only applies to new login sessions, so alice must log in
-again (or run `newgrp microtun-signer-operators`) before it takes effect. Then:
+Group membership applies to new login sessions only, so alice must log in
+again (or run `newgrp microtun-signer-operators`). To remove her:
+`deluser alice microtun-signer-operators`.
 
-  microtun-signer unlock --key-id microtun-firmware-prod
-
-To confirm the setup on a running service:
+To check the setup on a running service:
 
   stat -c '%U:%G %a' /run/microtun-signer/admin.sock
     -> microtun-signer:microtun-signer-operators 660
@@ -87,84 +48,114 @@ To confirm the setup on a running service:
   getent group microtun-signer
     -> the last field (members) should be empty
 
-To withdraw access: `deluser alice microtun-signer-operators`.
+Signing keys
+------------
+
+Generate an encrypted key with the installed CLI. It prompts twice for the
+passphrase and refuses to overwrite an existing file:
+
+  sudo microtun-signer generate --algorithm p256 \
+    --output /etc/microtun-signer/firmware-signing-key.encrypted.pem
+  sudo chown root:microtun-signer /etc/microtun-signer/firmware-signing-key.encrypted.pem
+  sudo chmod 0640 /etc/microtun-signer/firmware-signing-key.encrypted.pem
+
+--algorithm accepts p256 (alias secp256r1), secp256k1, rsa-pss-2048,
+rsa-pss-3072, rsa-pss-4096, slh-dsa-sha2-128s, fn-dsa-512-exp and
+fn-dsa-1024-exp. Set the same value as Algorithm, and the file as PEMPath,
+in the key's [[Key]] entry in config.toml.
+
+The fn-dsa-*-exp algorithms implement a pre-standard FN-DSA draft: their keys
+and signatures may not interoperate with the final FIPS 206 or with later
+versions of this package.
+
+To encrypt an existing private key with OpenSSL instead:
+
+  openssl pkcs8 -topk8 -v2 aes-256-cbc -scrypt \
+    -scrypt_N 16384 -scrypt_r 8 -scrypt_p 8 \
+    -in plain-key.pem -out firmware-signing-key.encrypted.pem
+
+PBKDF2 with at least 600000 iterations is also accepted
+(-v2prf hmacWithSHA256 -iter 600000).
+
+At startup the service refuses key files that are weakly encrypted, are
+symlinks, are not owned by root or the service user, are group-writable, or
+are accessible to other users. root:microtun-signer 0640, as above, passes.
+
+Upgrading from the former "rsa-pss" algorithm: change Algorithm to
+"rsa-pss-2048", "rsa-pss-3072" or "rsa-pss-4096" to match the key size before
+starting the service. Existing keys do not need to be regenerated.
+
+Unlocking keys
+--------------
+
+Every key starts locked whenever the service starts, including restarts.
+Passphrases are never stored in the configuration or as systemd credentials;
+an operator types them in:
+
+  microtun-signer unlock --key-id microtun-firmware-prod
+
+unlock reads the passphrase from the terminal only, never from arguments or
+environment variables. It connects to /run/microtun-signer/admin.sock and does
+not read config.toml unless --config is given, so operators need no access to
+/etc/microtun-signer.
 
 Keys that share a passphrase can be listed in a top-level [[Keyring]] in
-config.toml (with ID = "firmware-prod" and Keys = ["key-a", "key-b"]),
-then unlocked together with one prompt:
+config.toml and unlocked together with one prompt:
+
+  [[Keyring]]
+  ID = "firmware-prod"
+  Keys = ["key-a", "key-b"]
 
   microtun-signer unlock --keyring firmware-prod
 
-The server resolves keyring membership itself, so operators still need no
-access to the configuration.
+The service resolves keyring membership itself, so operators still need no
+access to the configuration. Members are decrypted one after another on a
+worker thread, so unlocking does not stall signing requests.
 
-The unlock subcommand uses the default socket path and does not read the service
-configuration unless --config is given explicitly, so operators need no access
-to /etc/microtun-signer. Human GitHub OAuth sessions and their refresh
-tokens exist only in process memory, so restarting the service invalidates them
-all (and relocks the signing keys):
+GitHub user sessions and their refresh tokens exist only in the service's
+memory. A restart therefore ends them all as well as relocking the keys:
 
   systemctl restart microtun-signer.service
   microtun-signer unlock --key-id microtun-firmware-prod
 
-The unlock subcommand reads the passphrase directly from the terminal with hidden
-input in Rust and never accepts the key passphrase as a command-line argument or
-environment variable. The service decrypts one key at a time (a keyring
-unlock decrypts its members one after another), on a worker thread
-separate from request handling, so an unlock does not stall signing requests.
-
 GitHub OAuth App
 ----------------
 
-Human identities sign in with the OAuth authorization code flow. Set
+GitHub users sign in with the OAuth authorization code flow. Set
 Server.PublicURL in config.toml to the URL users reach the signer at, and set
-the OAuth App's "Authorization callback URL" on GitHub to
+the OAuth App's "Authorization callback URL" on GitHub to:
 
   <Server.PublicURL>/v1/auth/github/callback
 
-The reverse proxy must forward /v1/auth/* to the service like the rest of the
-public API. Device Flow does not need to be enabled on the OAuth App.
+The reverse proxy must forward /v1/auth/* like the rest of the public API.
+Device Flow does not need to be enabled on the OAuth App.
 
 Sign-in attempts are rate-limited per client address. Behind a reverse proxy,
-set Server.ClientIPHeader (for example "X-Forwarded-For") so that the limit
-applies to each client rather than to the proxy as a whole.
+set Server.ClientIPHeader (for example "X-Forwarded-For"), or the limit applies
+to the proxy as a whole.
 
-GitHub OAuth client secret
---------------------------
+The client secret is read only from a systemd credential, never from
+environment variables or file paths in the configuration. The packaged unit
+loads the credential github-oauth-client-secret (the default
+GitHub.OAuthClientSecretCredential) from:
 
-The GitHub OAuth client secret is read only from a systemd credential; it is
-not accepted from environment variables or arbitrary file paths. The credential
-name matches GitHub.OAuthClientSecretCredential in the example configuration:
+  /etc/credstore.encrypted/microtun-github-oauth-client-secret
 
-  LoadCredentialEncrypted=github-oauth-client-secret:/etc/credstore.encrypted/microtun-github-oauth-client-secret
-
-Deployment-specific credential mappings should normally be placed in a systemd
-drop-in instead of editing the packaged unit, for example:
-
-  /etc/systemd/system/microtun-signer.service.d/credentials.conf
-
-To create the encrypted credential from a file containing the secret:
+Create that file from a file containing the secret:
 
   systemd-creds encrypt --name=github-oauth-client-secret \
     secret.txt /etc/credstore.encrypted/microtun-github-oauth-client-secret
 
-After configuring the TOML, signing key file, and OAuth systemd credential:
+To load it from somewhere else, override LoadCredentialEncrypted= in a drop-in
+such as /etc/systemd/system/microtun-signer.service.d/credentials.conf rather
+than editing the packaged unit.
+
+First start
+-----------
+
+Once config.toml, the signing key and the OAuth credential are in place:
 
   systemctl daemon-reload
   systemctl enable --now microtun-signer.service
   microtun-signer unlock --key-id microtun-firmware-prod
   systemctl status microtun-signer.service
-
-The package installs a single /usr/bin/microtun-signer executable. Use its
-`serve`, `unlock`, `sign`, `public-key`, `fingerprint`, and `logout` subcommands
-for service management, signing, public-key retrieval, and SPKI fingerprinting.
-
-FN-DSA keys
----------------------
-
-The fn-dsa-512-exp and fn-dsa-1024-exp algorithms are stateless and are
-generated, installed, and unlocked like any other key, for example
-`microtun-signer generate -a fn-dsa-512-exp -o key.pem`. They implement a
-pre-standard FN-DSA draft: keys and signatures may not interoperate with the
-final FIPS 206 or with later versions of this package. See README.md for
-encodings and limitations.
