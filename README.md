@@ -1,7 +1,7 @@
 # microtun-signer
 
 A small Rust service and CLI for signing firmware digests with ECDSA, RSA-PSS,
-post-quantum SLH-DSA, and experimental post-quantum FN-DSA.
+post-quantum SLH-DSA, and provisional post-quantum FN-DSA.
 
 <p align="center">
   <img src="assets/microtun-signer-mascot.png" alt="microtun-signer mascot: a superhero microchip signing firmware" width="420">
@@ -26,11 +26,11 @@ the CLI.
 | `rsa-pss-3072` | [RSA-PSS-3072 (Espressif ESP32 SBV2)](docs/rsa-pss.md) | 384 bytes |
 | `rsa-pss-4096` | [RSA-PSS-4096](docs/rsa-pss.md) | 512 bytes |
 | `slh-dsa-sha2-128s` | [SLH-DSA-SHA2-128s](docs/slh-dsa.md) | 7856 bytes |
-| `fn-dsa-512-exp` | [FN-DSA-512 (experimental)](docs/fn-dsa.md) | 666 bytes |
-| `fn-dsa-1024-exp` | [FN-DSA-1024 (experimental)](docs/fn-dsa.md) | 1280 bytes |
+| `fn-dsa-512-prov` | [FN-DSA-512 (provisional)](docs/fn-dsa.md) | 666 bytes |
+| `fn-dsa-1024-prov` | [FN-DSA-1024 (provisional)](docs/fn-dsa.md) | 1280 bytes |
 
 All algorithms are stateless and work the same way across the service, the CLI
-and local development keys. The `-exp` algorithms implement a pre-standard
+and local development keys. The `-prov` algorithms implement a pre-standard
 FN-DSA draft; read [FN-DSA signing](docs/fn-dsa.md) before using them.
 
 ## Build
@@ -406,19 +406,6 @@ cargo test --all-targets --locked
   including refresh tokens.
 - Release tags must be `vX.Y.Z` and match both `Cargo.toml` and
   `debian/changelog`.
-
-### Upgrading older configurations
-
-- Replace the `rsa-pss` algorithm with the size-specific identifier matching
-  the key (`rsa-pss-2048`, `-3072` or `-4096`). Keys don't need to be
-  regenerated or re-encrypted, and existing local RSA keys are recognized
-  automatically. `--rsa-bits` is gone.
-- Move `Keyring = "..."` from each `[[Key]]` into a top-level `[[Keyring]]`
-  with a `Keys` list.
-- Remove `PassphraseCredential` from `[[Key]]`; keys are now always unlocked
-  with `microtun-signer unlock`.
-- The GitHub OAuth App no longer needs Device Flow enabled, but it does need
-  the callback URL described in [Run it](#3-run-it).
 
 ## Contributing
 

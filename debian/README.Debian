@@ -60,11 +60,11 @@ passphrase and refuses to overwrite an existing file:
   sudo chmod 0640 /etc/microtun-signer/firmware-signing-key.encrypted.pem
 
 --algorithm accepts p256 (alias secp256r1), secp256k1, rsa-pss-2048,
-rsa-pss-3072, rsa-pss-4096, slh-dsa-sha2-128s, fn-dsa-512-exp and
-fn-dsa-1024-exp. Set the same value as Algorithm, and the file as PEMPath,
+rsa-pss-3072, rsa-pss-4096, slh-dsa-sha2-128s, fn-dsa-512-prov and
+fn-dsa-1024-prov. Set the same value as Algorithm, and the file as PEMPath,
 in the key's [[Key]] entry in config.toml.
 
-The fn-dsa-*-exp algorithms implement a pre-standard FN-DSA draft: their keys
+The fn-dsa-*-prov algorithms implement a pre-standard FN-DSA draft: their keys
 and signatures may not interoperate with the final FIPS 206 or with later
 versions of this package.
 

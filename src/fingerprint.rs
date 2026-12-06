@@ -80,7 +80,7 @@ fn fingerprint(pem: &str) -> Result<String> {
 
 fn hash_spki(der: &[u8]) -> Result<String> {
     // Validate the SPKI structure without restricting the algorithm OID:
-    // this also accepts the signer's experimental FN-DSA public keys and
+    // this also accepts the signer's provisional FN-DSA public keys and
     // SLH-DSA keys, which OpenSSL may not recognize.
     let spki = SubjectPublicKeyInfoRef::from_der(der)
         .map_err(|_| anyhow::anyhow!("invalid DER SubjectPublicKeyInfo"))?;
@@ -138,8 +138,8 @@ mod tests {
             KeyAlgorithm::P256,
             KeyAlgorithm::Secp256k1,
             KeyAlgorithm::RsaPss2048,
-            KeyAlgorithm::FnDsa512Exp,
-            KeyAlgorithm::FnDsa1024Exp,
+            KeyAlgorithm::FnDsa512Prov,
+            KeyAlgorithm::FnDsa1024Prov,
             KeyAlgorithm::SlhDsaSha2_128s,
         ] {
             let key = UnlockedKeyMaterial::generate(algorithm).unwrap();

@@ -47,7 +47,7 @@ PKCS#8.
   elliptic-curve point, not just its X coordinate or the whole PEM file.
 
 Use the public key for the same curve as the signing key. Unlike the
-experimental [FN-DSA](fn-dsa.md) encodings, these are conventional EC keys.
+provisional [FN-DSA](fn-dsa.md) encodings, these are conventional EC keys.
 
 ## Verification
 

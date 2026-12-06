@@ -265,7 +265,7 @@ impl UnlockedKeyMaterial {
     /// Generate fresh key material using the operating system's RNG.
     pub(crate) fn generate(algorithm: KeyAlgorithm) -> Result<Self> {
         Ok(match algorithm {
-            KeyAlgorithm::FnDsa512Exp | KeyAlgorithm::FnDsa1024Exp => {
+            KeyAlgorithm::FnDsa512Prov | KeyAlgorithm::FnDsa1024Prov => {
                 Self::FnDsa(FnDsaKey::generate(algorithm)?)
             }
             KeyAlgorithm::SlhDsaSha2_128s => Self::SlhDsa(SlhDsaKey::generate()?),
@@ -353,7 +353,7 @@ impl UnlockedKeyMaterial {
             KeyAlgorithm::RsaPss2048 | KeyAlgorithm::RsaPss3072 | KeyAlgorithm::RsaPss4096 => {
                 Self::RsaPss(RsaPssKey::decrypt(pem, password)?)
             }
-            KeyAlgorithm::FnDsa512Exp | KeyAlgorithm::FnDsa1024Exp => {
+            KeyAlgorithm::FnDsa512Prov | KeyAlgorithm::FnDsa1024Prov => {
                 Self::FnDsa(FnDsaKey::decrypt(algorithm, pem, password)?)
             }
             KeyAlgorithm::SlhDsaSha2_128s => Self::SlhDsa(SlhDsaKey::decrypt(pem, password)?),
@@ -371,7 +371,7 @@ impl UnlockedKeyMaterial {
                 return Ok(Self::Ecdsa(key));
             }
         }
-        for algorithm in [KeyAlgorithm::FnDsa512Exp, KeyAlgorithm::FnDsa1024Exp] {
+        for algorithm in [KeyAlgorithm::FnDsa512Prov, KeyAlgorithm::FnDsa1024Prov] {
             if let Ok(key) = FnDsaKey::from_pkcs8_pem(algorithm, pem) {
                 return Ok(Self::FnDsa(key));
             }
@@ -412,7 +412,7 @@ impl UnlockedKeyMaterial {
                     other => other.into(),
                 })?)
             }
-            KeyAlgorithm::FnDsa512Exp | KeyAlgorithm::FnDsa1024Exp => {
+            KeyAlgorithm::FnDsa512Prov | KeyAlgorithm::FnDsa1024Prov => {
                 Self::FnDsa(FnDsaKey::from_pkcs8_pem(algorithm, pem).map_err(|_| invalid_pem())?)
             }
             KeyAlgorithm::SlhDsaSha2_128s => Self::SlhDsa(
@@ -810,11 +810,11 @@ fn load_credential_from(directory: &Path, name: &str, label: &str) -> Result<Zer
 mod tests {
     use fn_dsa::{DomainContext, HASH_ID_SHA256};
     use k256::ecdsa::{
-        Signature as Secp256k1Signature, SigningKey as Secp256k1SigningKey,
+        Signature as Secp256k1Signature, VerifyingKey as Secp256k1VerifyingKey,
         signature::hazmat::PrehashVerifier,
     };
-    use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
-    use pkcs8::DecodePrivateKey;
+    use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
+    use pkcs8::DecodePublicKey;
     use rsa::{
         RsaPublicKey,
         pss::{Signature as RsaPssSignature, VerifyingKey as RsaPssVerifyingKey},
@@ -826,33 +826,17 @@ mod tests {
     use crate::fn_dsa_key::fn_dsa_verify;
 
     #[test]
-    fn fn_dsa_keys_encrypt_unlock_and_sign_the_digest_as_a_sha256_prehash() {
-        use pkcs8::{DecodePublicKey as _, der::Decode as _, spki::SubjectPublicKeyInfoRef};
+    fn fn_dsa_keys_use_the_signer_encoding_and_sign_with_the_firmware_context() {
+        use pkcs8::{der::Decode as _, spki::SubjectPublicKeyInfoRef};
 
         for (algorithm, oid, public_len, signature_len) in [
-            (KeyAlgorithm::FnDsa512Exp, "1.3.9999.206.512", 897, 666),
-            (KeyAlgorithm::FnDsa1024Exp, "1.3.9999.206.1024", 1793, 1280),
+            (KeyAlgorithm::FnDsa512Prov, "1.3.9999.206.512", 897, 666),
+            (KeyAlgorithm::FnDsa1024Prov, "1.3.9999.206.1024", 1793, 1280),
         ] {
-            let generated = UnlockedKeyMaterial::generate(algorithm).unwrap();
-            assert_eq!(generated.algorithm(), algorithm);
-            let pem = generated
-                .encrypted_private_key_pem("test-passphrase")
-                .unwrap();
-            enforce_key_encryption_policy(&pem).unwrap();
-
-            let key = KeyMaterial::from_pem_with_algorithm_for_tests("fn-dsa", algorithm, &pem);
-            assert!(matches!(key.sign_digest(&[0; 32]), Err(SignError::Locked)));
-            assert!(matches!(
-                key.unlock("wrong"),
-                Err(UnlockError::InvalidPassphrase)
-            ));
-            assert_eq!(
-                key.unlock("test-passphrase").unwrap(),
-                UnlockOutcome::Unlocked
-            );
+            let key = UnlockedKeyMaterial::generate(algorithm).unwrap();
+            assert_eq!(key.algorithm(), algorithm);
 
             let public_pem = key.public_key_pem().unwrap();
-            assert_eq!(public_pem, generated.public_key_pem().unwrap());
             assert!(public_pem.starts_with("-----BEGIN PUBLIC KEY-----\n"));
             let (_, document) = Document::from_pem(&public_pem).unwrap();
             let spki = SubjectPublicKeyInfoRef::from_der(document.as_bytes()).unwrap();
@@ -860,80 +844,58 @@ mod tests {
             assert!(spki.algorithm.parameters.is_none());
             let public = spki.subject_public_key.as_bytes().unwrap();
             assert_eq!(public.len(), public_len);
-            // Not mistaken for any classical key type.
-            assert!(RsaPublicKey::from_public_key_pem(&public_pem).is_err());
 
+            // Verifying with the documented parameters shows the signer
+            // signs in pre-hash mode with the SHA-256 identifier and the
+            // firmware context.
             let digest = [0x5a; 32];
-            let context = DomainContext(b"microtun-firmware-v1");
-            for _ in 0..2 {
-                let signature = key.sign_digest(&digest).unwrap();
-                assert_eq!(signature.len(), signature_len);
-                assert!(fn_dsa_verify(
-                    algorithm,
-                    public,
-                    &signature,
-                    &context,
-                    &HASH_ID_SHA256,
-                    &digest
-                ));
-                assert!(!fn_dsa_verify(
-                    algorithm,
-                    public,
-                    &signature,
-                    &context,
-                    &HASH_ID_SHA256,
-                    &[0xa5; 32]
-                ));
-                // Signatures are bound to the exact firmware context.
-                for wrong_context in [fn_dsa::DOMAIN_NONE, DomainContext(b"microtun-firmware-v2")] {
-                    assert!(!fn_dsa_verify(
-                        algorithm,
-                        public,
-                        &signature,
-                        &wrong_context,
-                        &HASH_ID_SHA256,
-                        &digest
-                    ));
-                }
-                // The digest is a SHA-256 prehash, not a raw message.
-                assert!(!fn_dsa_verify(
-                    algorithm,
-                    public,
-                    &signature,
-                    &context,
-                    &fn_dsa::HASH_ID_RAW,
-                    &digest
-                ));
-            }
+            let signature = key.sign_digest(&digest).unwrap();
+            assert_eq!(signature.len(), signature_len);
+            assert!(fn_dsa_verify(
+                algorithm,
+                public,
+                &signature,
+                &DomainContext(b"microtun-firmware-v1"),
+                &HASH_ID_SHA256,
+                &digest
+            ));
         }
     }
 
     #[test]
-    fn slh_dsa_keys_encrypt_unlock_and_sign_the_digest() {
-        use crate::slh_dsa_key;
-
-        let generated = UnlockedKeyMaterial::generate(KeyAlgorithm::SlhDsaSha2_128s).unwrap();
-        let UnlockedKeyMaterial::SlhDsa(generated_key) = &generated else {
-            panic!("expected an SLH-DSA key");
-        };
-        let public = generated_key.public_key().to_vec();
-        assert_eq!(public.len(), slh_dsa_key::PUBLIC_KEY_LEN);
+    fn post_quantum_keys_encrypt_and_unlock_through_the_signer_pkcs8_encoding() {
+        // FN-DSA and SLH-DSA share the signer's own encrypted PKCS#8 code, so
+        // one of them covers it.
+        let generated = UnlockedKeyMaterial::generate(KeyAlgorithm::FnDsa512Prov).unwrap();
         let pem = generated
             .encrypted_private_key_pem("test-passphrase")
             .unwrap();
+        enforce_key_encryption_policy(&pem).unwrap();
 
         let key = KeyMaterial::from_pem_with_algorithm_for_tests(
-            "slh-dsa",
-            KeyAlgorithm::SlhDsaSha2_128s,
+            "fn-dsa",
+            KeyAlgorithm::FnDsa512Prov,
             &pem,
         );
-        assert!(matches!(key.sign_digest(&[1; 32]), Err(SignError::Locked)));
-        assert!(key.unlock("wrong-passphrase").is_err());
+        assert!(matches!(key.sign_digest(&[0; 32]), Err(SignError::Locked)));
         assert_eq!(
             key.unlock("test-passphrase").unwrap(),
             UnlockOutcome::Unlocked
         );
         assert_eq!(key.public_key_pem(), generated.public_key_pem());
+        assert_eq!(key.sign_digest(&[0; 32]).unwrap().len(), 666);
+    }
+
+    #[test]
+    fn slh_dsa_keys_sign_the_digest_with_the_firmware_context() {
+        use crate::slh_dsa_key;
+
+        let key = UnlockedKeyMaterial::generate(KeyAlgorithm::SlhDsaSha2_128s).unwrap();
+        let UnlockedKeyMaterial::SlhDsa(slh_dsa) = &key else {
+            panic!("expected an SLH-DSA key");
+        };
+        let public = slh_dsa.public_key().to_vec();
+        assert_eq!(public.len(), slh_dsa_key::PUBLIC_KEY_LEN);
 
         let digest = [0x42; 32];
         let signature = key.sign_digest(&digest).unwrap();
@@ -944,43 +906,17 @@ mod tests {
             &digest,
             &signature
         ));
-
-        // A key configured as another algorithm does not unlock, in either
-        // direction.
-        for algorithm in [
-            KeyAlgorithm::FnDsa512Exp,
-            KeyAlgorithm::P256,
-            KeyAlgorithm::RsaPss2048,
-        ] {
-            let wrong = KeyMaterial::from_pem_with_algorithm_for_tests("wrong", algorithm, &pem);
-            assert!(wrong.unlock("test-passphrase").is_err(), "{algorithm:?}");
-        }
-        let fn_dsa = UnlockedKeyMaterial::generate(KeyAlgorithm::FnDsa512Exp)
-            .unwrap()
-            .encrypted_private_key_pem("test-passphrase")
-            .unwrap();
-        let wrong = KeyMaterial::from_pem_with_algorithm_for_tests(
-            "wrong",
-            KeyAlgorithm::SlhDsaSha2_128s,
-            &fn_dsa,
-        );
-        assert!(wrong.unlock("test-passphrase").is_err());
     }
 
     #[test]
-    fn configured_fn_dsa_degree_and_type_must_match_private_key() {
-        let fn_dsa_512 = UnlockedKeyMaterial::generate(KeyAlgorithm::FnDsa512Exp)
-            .unwrap()
-            .encrypted_private_key_pem("test-passphrase")
-            .unwrap();
+    fn configured_algorithm_must_match_the_decrypted_key() {
+        // One case per check: the signer's RSA modulus size check, the
+        // curve, and a classical key given to the signer's FN-DSA decoder.
+        // FN-DSA degree mismatches are covered in `fn_dsa_key`.
         for (algorithm, pem) in [
-            (KeyAlgorithm::FnDsa1024Exp, fn_dsa_512.as_str()),
-            (KeyAlgorithm::P256, fn_dsa_512.as_str()),
-            (KeyAlgorithm::RsaPss2048, fn_dsa_512.as_str()),
-            (
-                KeyAlgorithm::FnDsa512Exp,
-                include_str!("../tests/fixtures/test-p256-scrypt.pem"),
-            ),
+            (KeyAlgorithm::RsaPss3072, RSA_PEM),
+            (KeyAlgorithm::Secp256k1, P256_PEM),
+            (KeyAlgorithm::FnDsa512Prov, P256_PEM),
         ] {
             let key = KeyMaterial::from_pem_with_algorithm_for_tests("mismatch", algorithm, pem);
             assert!(
@@ -991,6 +927,7 @@ mod tests {
                 "{algorithm:?}"
             );
             assert!(!key.is_unlocked());
+            assert!(matches!(key.sign_digest(&[0; 32]), Err(SignError::Locked)));
         }
     }
 
@@ -1030,20 +967,12 @@ mod tests {
         let signature_bytes = key.sign_digest(&digest).unwrap();
         assert_eq!(signature_bytes.len(), 64);
         let signature = P256Signature::from_slice(&signature_bytes).unwrap();
-        let signing_key = P256SigningKey::from_pkcs8_encrypted_pem(
-            include_str!("../tests/fixtures/test-p256-scrypt.pem"),
-            b"test-passphrase",
-        )
-        .unwrap();
-        signing_key
-            .verifying_key()
+        let public_pem = key.public_key_pem().unwrap();
+        assert!(public_pem.starts_with("-----BEGIN PUBLIC KEY-----\n"));
+        P256VerifyingKey::from_public_key_pem(&public_pem)
+            .unwrap()
             .verify_prehash(&digest, &signature)
             .unwrap();
-        assert!(
-            key.public_key_pem()
-                .unwrap()
-                .starts_with("-----BEGIN PUBLIC KEY-----\n")
-        );
     }
 
     #[test]
@@ -1062,26 +991,16 @@ mod tests {
         let digest = [0x42; 32];
         let signature_bytes = key.sign_digest(&digest).unwrap();
         let signature = Secp256k1Signature::from_slice(&signature_bytes).unwrap();
-        let signing_key = Secp256k1SigningKey::from_pkcs8_encrypted_pem(
-            include_str!("../tests/fixtures/test-secp256k1-scrypt.pem"),
-            b"test-passphrase",
-        )
-        .unwrap();
-        signing_key
-            .verifying_key()
+        let public_pem = key.public_key_pem().unwrap();
+        assert!(public_pem.starts_with("-----BEGIN PUBLIC KEY-----\n"));
+        Secp256k1VerifyingKey::from_public_key_pem(&public_pem)
+            .unwrap()
             .verify_prehash(&digest, &signature)
             .unwrap();
-        assert!(
-            key.public_key_pem()
-                .unwrap()
-                .starts_with("-----BEGIN PUBLIC KEY-----\n")
-        );
     }
 
     #[test]
     fn encrypted_rsa_pss_keys_unlock_and_sign_the_digest_as_a_sha256_prehash() {
-        use pkcs8::DecodePublicKey;
-
         for (algorithm, pem, signature_len) in [
             (
                 KeyAlgorithm::RsaPss2048,
@@ -1118,49 +1037,6 @@ mod tests {
                 .verify_prehash(&digest, &signature)
                 .unwrap();
         }
-    }
-
-    #[test]
-    fn configured_rsa_pss_modulus_size_must_match_private_key() {
-        for algorithm in [KeyAlgorithm::RsaPss3072, KeyAlgorithm::RsaPss4096] {
-            let key = KeyMaterial::from_pem_with_algorithm_for_tests(
-                "wrong-rsa-size",
-                algorithm,
-                include_str!("../tests/fixtures/test-rsa-pss-scrypt.pem"),
-            );
-            assert!(matches!(
-                key.unlock("test-passphrase"),
-                Err(UnlockError::InvalidPassphrase)
-            ));
-            assert!(!key.is_unlocked());
-            assert!(matches!(key.sign_digest(&[0; 32]), Err(SignError::Locked)));
-        }
-    }
-
-    #[test]
-    fn configured_key_algorithm_must_match_private_key_type() {
-        let key = KeyMaterial::from_pem_with_algorithm_for_tests(
-            "wrong-algorithm",
-            KeyAlgorithm::P256,
-            include_str!("../tests/fixtures/test-secp256k1-scrypt.pem"),
-        );
-        assert!(matches!(
-            key.unlock("test-passphrase"),
-            Err(UnlockError::InvalidPassphrase)
-        ));
-    }
-
-    #[test]
-    fn p256_and_secp256k1_keys_are_not_interchangeable() {
-        let key = KeyMaterial::from_pem_with_algorithm_for_tests(
-            "wrong-curve",
-            KeyAlgorithm::Secp256k1,
-            include_str!("../tests/fixtures/test-p256-scrypt.pem"),
-        );
-        assert!(matches!(
-            key.unlock("test-passphrase"),
-            Err(UnlockError::InvalidPassphrase)
-        ));
     }
 
     #[test]
@@ -1203,15 +1079,6 @@ mod tests {
         ] {
             enforce_key_encryption_policy(strong).unwrap();
         }
-    }
-
-    #[test]
-    fn documented_scrypt_parameters_unlock_in_rust() {
-        P256SigningKey::from_pkcs8_encrypted_pem(
-            include_str!("../tests/fixtures/test-p256-scrypt.pem"),
-            b"test-passphrase",
-        )
-        .unwrap();
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {

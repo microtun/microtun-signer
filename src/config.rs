@@ -136,15 +136,19 @@ pub enum KeyAlgorithm {
     #[serde(rename = "rsa-pss-4096")]
     #[value(name = "rsa-pss-4096")]
     RsaPss4096,
-    /// Experimental: tracks a pre-standard FN-DSA draft. Keys and
+    /// Provisional: tracks a pre-standard FN-DSA draft. Keys and
     /// signatures may not interoperate with the final FIPS 206.
-    #[serde(rename = "fn-dsa-512-exp")]
-    #[value(name = "fn-dsa-512-exp")]
-    FnDsa512Exp,
-    /// Experimental: see [`KeyAlgorithm::FnDsa512Exp`].
-    #[serde(rename = "fn-dsa-1024-exp")]
-    #[value(name = "fn-dsa-1024-exp")]
-    FnDsa1024Exp,
+    ///
+    /// `fn-dsa-512-exp` is accepted as a deprecated alias for older configs.
+    #[serde(rename = "fn-dsa-512-prov", alias = "fn-dsa-512-exp")]
+    #[value(name = "fn-dsa-512-prov", alias = "fn-dsa-512-exp")]
+    FnDsa512Prov,
+    /// Provisional: see [`KeyAlgorithm::FnDsa512Prov`].
+    ///
+    /// `fn-dsa-1024-exp` is accepted as a deprecated alias for older configs.
+    #[serde(rename = "fn-dsa-1024-prov", alias = "fn-dsa-1024-exp")]
+    #[value(name = "fn-dsa-1024-prov", alias = "fn-dsa-1024-exp")]
+    FnDsa1024Prov,
     /// SLH-DSA-SHA2-128s (FIPS 205), pure mode over the digest bytes.
     #[serde(rename = "slh-dsa-sha2-128s")]
     #[value(name = "slh-dsa-sha2-128s")]
@@ -159,8 +163,8 @@ impl KeyAlgorithm {
             Self::RsaPss2048 => "rsa-pss-2048",
             Self::RsaPss3072 => "rsa-pss-3072",
             Self::RsaPss4096 => "rsa-pss-4096",
-            Self::FnDsa512Exp => "fn-dsa-512-exp",
-            Self::FnDsa1024Exp => "fn-dsa-1024-exp",
+            Self::FnDsa512Prov => "fn-dsa-512-prov",
+            Self::FnDsa1024Prov => "fn-dsa-1024-prov",
             Self::SlhDsaSha2_128s => "slh-dsa-sha2-128s",
         }
     }
@@ -169,8 +173,8 @@ impl KeyAlgorithm {
         match self {
             Self::P256
             | Self::Secp256k1
-            | Self::FnDsa512Exp
-            | Self::FnDsa1024Exp
+            | Self::FnDsa512Prov
+            | Self::FnDsa1024Prov
             | Self::SlhDsaSha2_128s => None,
             Self::RsaPss2048 => Some(2048),
             Self::RsaPss3072 => Some(3072),
@@ -900,8 +904,8 @@ Keys = ["test-key"]
         }
 
         for (name, algorithm) in [
-            ("fn-dsa-512-exp", KeyAlgorithm::FnDsa512Exp),
-            ("fn-dsa-1024-exp", KeyAlgorithm::FnDsa1024Exp),
+            ("fn-dsa-512-prov", KeyAlgorithm::FnDsa512Prov),
+            ("fn-dsa-1024-prov", KeyAlgorithm::FnDsa1024Prov),
             ("slh-dsa-sha2-128s", KeyAlgorithm::SlhDsaSha2_128s),
         ] {
             let fn_dsa = text.replace("Algorithm = \"p256\"", &format!("Algorithm = \"{name}\""));
@@ -909,6 +913,18 @@ Keys = ["test-key"]
             assert_eq!(config.keys[0].algorithm, algorithm);
             assert_eq!(algorithm.as_str(), name);
             assert_eq!(algorithm.rsa_bits(), None);
+            assert_eq!(KeyAlgorithm::from_str(name, false).unwrap(), algorithm);
+        }
+
+        // Deprecated pre-rename names still parse, but report the new name.
+        for (name, algorithm) in [
+            ("fn-dsa-512-exp", KeyAlgorithm::FnDsa512Prov),
+            ("fn-dsa-1024-exp", KeyAlgorithm::FnDsa1024Prov),
+        ] {
+            let legacy = text.replace("Algorithm = \"p256\"", &format!("Algorithm = \"{name}\""));
+            let config: Config = toml::from_str(&legacy).unwrap();
+            assert_eq!(config.keys[0].algorithm, algorithm);
+            assert_ne!(algorithm.as_str(), name);
             assert_eq!(KeyAlgorithm::from_str(name, false).unwrap(), algorithm);
         }
 

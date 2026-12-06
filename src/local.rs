@@ -714,8 +714,12 @@ mod tests {
 
         let store = TempStore::new("fn-dsa");
         for (algorithm, other, signature_len) in [
-            (KeyAlgorithm::FnDsa512Exp, KeyAlgorithm::FnDsa1024Exp, 666),
-            (KeyAlgorithm::FnDsa1024Exp, KeyAlgorithm::FnDsa512Exp, 1280),
+            (KeyAlgorithm::FnDsa512Prov, KeyAlgorithm::FnDsa1024Prov, 666),
+            (
+                KeyAlgorithm::FnDsa1024Prov,
+                KeyAlgorithm::FnDsa512Prov,
+                1280,
+            ),
         ] {
             let id = algorithm.as_str();
             assert_eq!(store.init(id, algorithm).unwrap(), Outcome::Created);
@@ -756,7 +760,7 @@ mod tests {
         let id = algorithm.as_str();
         assert_eq!(store.init(id, algorithm).unwrap(), Outcome::Created);
         assert_eq!(store.init(id, algorithm).unwrap(), Outcome::AlreadyPresent);
-        assert!(store.init(id, KeyAlgorithm::FnDsa512Exp).is_err());
+        assert!(store.init(id, KeyAlgorithm::FnDsa512Prov).is_err());
         assert!(store.init(id, KeyAlgorithm::P256).is_err());
 
         // The stored file says what it is.
@@ -776,7 +780,7 @@ mod tests {
 
         let pem = key.private_pem().unwrap();
         assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
-        assert!(UnlockedKeyMaterial::parse_import(KeyAlgorithm::FnDsa512Exp, &pem).is_err());
+        assert!(UnlockedKeyMaterial::parse_import(KeyAlgorithm::FnDsa512Prov, &pem).is_err());
         assert!(UnlockedKeyMaterial::parse_import(KeyAlgorithm::P256, &pem).is_err());
         assert_eq!(
             store.import(id, algorithm, &pem).unwrap(),
@@ -792,7 +796,7 @@ mod tests {
         );
 
         // Other key types are not mistaken for SLH-DSA.
-        let fn_dsa = UnlockedKeyMaterial::generate(KeyAlgorithm::FnDsa512Exp).unwrap();
+        let fn_dsa = UnlockedKeyMaterial::generate(KeyAlgorithm::FnDsa512Prov).unwrap();
         assert!(
             UnlockedKeyMaterial::parse_import(algorithm, &fn_dsa.private_pem().unwrap()).is_err()
         );
